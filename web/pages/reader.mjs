@@ -80,7 +80,7 @@ export default function ReaderPage({ projectId }) {
         <button class="btn ghost" disabled=${exporting === group.id} onClick=${() => exportChapter(group)}>${exporting === group.id ? '导出中…' : '导出本章视频'}</button></h2>` : null}
       ${group.pages.map((p) => html`<figure class="reader-page" key=${p.id} data-audio=${p.audio ? '1' : ''}>
         ${p.cover ? html`<img src=${p.cover} alt=${p.title || ''} loading="lazy" />` : html`<div class="reader-empty">这一页还没有图</div>`}
-        ${p.audio ? html`<audio class="reader-audio" controls preload="none" src=${p.audio}></audio>` : null}
+        ${p.audio ? html`<button class="reader-voice-btn" title="播放配音" onClick=${(e) => { const a = e.currentTarget.parentElement.querySelector('.reader-audio'); document.querySelectorAll('.reader-audio').forEach((x) => { if (x !== a) x.pause(); }); if (a.paused) a.play().catch(() => {}); else a.pause(); }}>🔊</button><audio class="reader-audio" preload="none" src=${p.audio}></audio>` : null}
         ${p.title ? html`<figcaption>${p.title}</figcaption>` : null}
       </figure>`)}
     </section>`)}
