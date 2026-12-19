@@ -7,6 +7,9 @@ export default function ReaderPage({ projectId }) {
   const [error, setError] = useState('');
   const [muted, setMuted] = useState(false);
   const [exporting, setExporting] = useState('');
+  const [showToc, setShowToc] = useState(false);
+  const [nowPlaying, setNowPlaying] = useState(null);
+  const [playing, setPlaying] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -36,8 +39,8 @@ export default function ReaderPage({ projectId }) {
         if (!audio) continue;
         if (e.isIntersecting && e.intersectionRatio >= 0.6) {
           document.querySelectorAll('.reader-audio').forEach((a) => { if (a !== audio) a.pause(); });
-          audio.play().catch(() => {});
-        } else if (!e.isIntersecting) audio.pause();
+          setNowPlaying(e.target.dataset.title || ''); setPlaying(true); audio.play().catch(() => setPlaying(false)); audio.onended = () => setPlaying(false);
+        } else if (!e.isIntersecting) { audio.pause(); }
       }
     }, { threshold: [0, 0.6, 1] });
     document.querySelectorAll('.reader-page[data-audio]').forEach((el) => obs.observe(el));
@@ -78,12 +81,23 @@ export default function ReaderPage({ projectId }) {
     ${groups.map((group) => html`<section class="reader-chapter" key=${group.id || 'none'}>
       ${group.title ? html`<h2 class="reader-chapter-title" id=${'ch-' + group.id}>${group.title}
         <button class="btn ghost" disabled=${exporting === group.id} onClick=${() => exportChapter(group)}>${exporting === group.id ? '导出中…' : '导出本章视频'}</button></h2>` : null}
-      ${group.pages.map((p) => html`<figure class="reader-page" key=${p.id} data-audio=${p.audio ? '1' : ''}>
+      ${group.pages.map((p) => html`<figure class="reader-page" key=${p.id} data-audio=${p.audio ? '1' : ''} data-title=${p.title || ''}>
         ${p.cover ? html`<img src=${p.cover} alt=${p.title || ''} loading="lazy" />` : html`<div class="reader-empty">这一页还没有图</div>`}
         ${p.audio ? html`<button class="reader-voice-btn" title="播放配音" onClick=${(e) => { const a = e.currentTarget.parentElement.querySelector('.reader-audio'); document.querySelectorAll('.reader-audio').forEach((x) => { if (x !== a) x.pause(); }); if (a.paused) a.play().catch(() => {}); else a.pause(); }}>🔊</button><audio class="reader-audio" preload="none" src=${p.audio}></audio>` : null}
         ${p.title ? html`<figcaption>${p.title}</figcaption>` : null}
       </figure>`)}
     </section>`)}
     <p class="hint reader-end">— 完 —</p>
+    <div class="reader-bottombar">
+      <button class="reader-toc-btn" onClick=${() => setShowToc(!showToc)}>☰ 章节目录</button>
+      <div class="reader-now">${nowPlaying ? (playing ? '♪ ' : '❚❚ ') + nowPlaying : '滚动到某页自动播放配音'}</div>
+      <button class="reader-play-btn" onClick=${() => { const a = [...document.querySelectorAll('.reader-audio')].find((x) => !x.paused) || document.querySelector('.reader-page[data-audio] .reader-audio'); if (!a) return; if (a.paused) { a.play().catch(() => {}); setPlaying(true); } else { a.pause(); setPlaying(false); } }}>${playing ? '❚❚' : '▶'}</button>
+    </div>
+    ${showToc ? html`<div class="reader-toc" onClick=${() => setShowToc(false)}>
+      <div class="reader-toc-panel" onClick=${(e) => e.stopPropagation()}>
+        <b>章节目录</b>
+        ${groups.map((g) => html`<button class="reader-toc-item" key=${g.id} onClick=${() => { setShowToc(false); document.getElementById('ch-' + g.id)?.scrollIntoView({ behavior: 'smooth' }); }}>${g.title || '未分章'}<span>${g.pages.length} 页</span></button>`)}
+      </div>
+    </div>` : null}
   </div>`;
 }

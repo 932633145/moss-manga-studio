@@ -556,7 +556,7 @@ async function route(req, res, url) {
       const byId = new Map(pages.map((x) => [x.id, x]));
       const { execFile } = await import('node:child_process');
       const { promisify } = await import('node:util');
-      const run = promisify(execFile);
+      const run = (file, args) => promisify(execFile)(file, args, { maxBuffer: 16 * 1024 * 1024 });
       const outDir = join(ARCHIVE, 'projects', slug, 'exports');
       await mkdir(outDir, { recursive: true });
       const outName = `${chapterId || 'all'}.mp4`;
@@ -569,17 +569,17 @@ async function route(req, res, url) {
         const imgFile = join(ARCHIVE, 'projects', slug, 'images', img.split('/').pop());
         const audioFile = page.audio ? join(ARCHIVE, 'projects', slug, 'audio', page.audio.split('/').pop()) : '';
         const seg = join(outDir, `seg-${pid}.mp4`);
-        const args = ['-y', '-loop', '1', '-i', imgFile];
+        const args = ['-y', '-loglevel', 'error', '-loop', '1', '-framerate', '2', '-i', imgFile];
         if (audioFile && existsSync(audioFile)) args.push('-i', audioFile, '-c:a', 'aac', '-shortest');
         else args.push('-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-t', '3', '-c:a', 'aac');
-        args.push('-vf', 'scale=768:1280:force_original_aspect_ratio=decrease,pad=768:1280:(ow-iw)/2:(oh-ih)/2,format=yuv420p', '-r', '24', '-c:v', 'libx264', seg);
+        args.push('-vf', 'scale=768:1280:force_original_aspect_ratio=decrease,pad=768:1280:(ow-iw)/2:(oh-ih)/2,format=yuv420p', '-r', '2', '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage', seg);
         await run('ffmpeg', args);
         segments.push(seg);
       }
       if (!segments.length) return fail(res, 400, '本章还没有可导出的页面');
       const listFile = join(outDir, 'list.txt');
       await writeFile(listFile, segments.map((x) => `file '${x}'`).join('\n'));
-      await run('ffmpeg', ['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', join(outDir, outName)]);
+      await run('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', join(outDir, outName)]);
       return json(res, 200, { ok: true, url: `/media/${slug}/exports/${outName}` });
     }
 
