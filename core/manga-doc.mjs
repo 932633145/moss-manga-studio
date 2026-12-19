@@ -140,6 +140,7 @@ export function createCharacterItem(patch = {}) {
     id: uid('ch'),
     bbox: [40, 900, 300, 1240],
     ref: '',
+    variant: '',
     ...patch,
   };
 }
@@ -252,6 +253,7 @@ export function normalizePage(raw = {}) {
     id: raw.id || uid('pg'),
     index: Number(raw.index) || 1,
     title: String(raw.title || ''),
+    chapter: String(raw.chapter || ''), audio: String(raw.audio || ''),
     rev: Number(raw.rev) || 0,
     version: SCHEMA_VERSION,
     size: [size.width, size.height],

@@ -6,8 +6,9 @@
 // 不做 Agent、不做对话：改内容由用户点，或由外部 Agent 走 CLI。
 
 import { createServer } from 'node:http';
-import { createReadStream, existsSync, watch } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { createReadStream, existsSync, readFileSync, watch } from 'node:fs';
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import { EventEmitter } from 'node:events';
 
@@ -33,7 +34,8 @@ import {
 } from './scripts/lib/archive.mjs';
 import { listWorkflows, readWorkflow, saveWorkflow, checkWorkflow } from './scripts/lib/workflow.mjs';
 import { renderPage } from './scripts/lib/render.mjs';
-import { editPage, sourceVersion, recommendedVersion } from './scripts/lib/edit.mjs';
+import { editPage, sourceVersion } from './scripts/lib/edit.mjs';
+import { createTasks } from './scripts/lib/tasks.mjs';
 import { compilePage } from './core/compile.mjs';
 import { normalizeCharacters } from './core/characters.mjs';
 import { createPanelItem } from './core/manga-doc.mjs';
@@ -46,25 +48,30 @@ const CONFIG = await readConfig(CONFIG_DIR);
 const ARCHIVE = resolveArchiveDir(CONFIG, process.env.MOSS_ARCHIVE);
 const WEB = resolve(import.meta.dirname, 'web');
 const CORE = resolve(import.meta.dirname, 'core');
+// 版本号只在 package.json 里写一次，/api/health 跟着它走
+const VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+})();
 
 const bus = new EventEmitter();
 bus.setMaxListeners(32);
-const jobs = [];
+// 生成任务表 + 队列：网页点生成、Agent 用 CLI 出图，最后都记到这里
+const tasks = createTasks({ emit: (type, task) => bus.emit(type, task) });
 
 // ---------------------------------------------------------------- 存档监听
 // CLI / Agent 直接改存档（写页面 JSON、出图）不会经过服务器，这里盯着目录，
 // 变了就通过 SSE 推给网页，省得手动刷新。
+//
+// 判断「要不要刷新」靠 rev / 版本号比较，不靠时间窗：
+// 时间窗会漏事件（网页刚存完、Agent 紧接着改，那次改动就永久丢了）。
 
 const WATCH_DEBOUNCE = 300;
-const SELF_WRITE_WINDOW = 1200;
 let pendingChanges = new Map();
 let watchTimer = null;
-let selfWriteUntil = 0;
-
-/** 服务器自己发起的写（网页保存、网页出图）不应该再推回给网页 */
-function markSelfWrite() {
-  selfWriteUntil = Date.now() + SELF_WRITE_WINDOW;
-}
 
 /** 只关心页面、版本、图片、项目文件；日志/pid/日志滚动一律忽略 */
 function classifyPath(rel) {
@@ -80,24 +87,110 @@ function classifyPath(rel) {
   return null;
 }
 
+/** 每个项目已经见过的版本号：用来认出「谁出了新版图」 */
+const knownVersions = new Map();
+
+async function rememberVersions(slug) {
+  const store = await getVersions(ARCHIVE, slug).catch(() => ({ items: [] }));
+  const ids = (store.items || []).map((v) => v.id);
+  knownVersions.set(slug, new Set(ids));
+  return store;
+}
+
+async function seedVersions() {
+  const projects = await listProjects(ARCHIVE).catch(() => []);
+  for (const project of projects) await rememberVersions(project.slug);
+}
+
+/**
+ * 新出现的版本 = 外面出的图（CLI / Agent）。
+ * 网页自己点生成的那条已经有任务了，用 byVersion / recentlyTouched 排掉，避免一条结果两条任务。
+ */
+async function attributeVersions(slug) {
+  const store = await getVersions(ARCHIVE, slug).catch(() => ({ items: [] }));
+  const seen = knownVersions.get(slug) || new Set();
+  const all = store.items || [];
+  const fresh = all.filter((v) => !seen.has(v.id));
+  knownVersions.set(slug, new Set(all.map((v) => v.id)));
+
+  for (const version of fresh) {
+    if (tasks.byVersion(version.id)) continue;
+    if (tasks.recentlyTouched(slug, version.page)) continue;
+    const page = await getPage(ARCHIVE, slug, version.page).catch(() => null);
+    tasks.add({
+      project: slug,
+      page: version.page,
+      index: version.pageIndex ?? page?.index,
+      title: page?.title || '',
+      kind: version.kind || 'render',
+      source: 'agent',
+      status: 'done',
+      versionId: version.id,
+      image: version.image,
+      seed: version.seed,
+      at: version.at || new Date().toISOString(),
+      finishedAt: version.at || new Date().toISOString(),
+    });
+  }
+}
 async function flushChanges() {
   watchTimer = null;
   const items = [...pendingChanges.values()];
   pendingChanges = new Map();
   if (!items.length) return;
-  if (Date.now() < selfWriteUntil) return;
+
+  // 页面事件带上 rev：客户端拿它和手上的 page.rev 比，比自己新才刷新
+  for (const item of items) {
+    if (item.kind !== 'page') continue;
+    const page = await getPage(ARCHIVE, item.project, item.page).catch(() => null);
+    if (!page) continue;
+    item.rev = page.rev;
+    item.index = page.index;
+    item.title = page.title;
+    item.mtime = await pageMtime(item.project, item.page);
+  }
+
   const state = await readState(ARCHIVE).catch(() => ({}));
   bus.emit('archive', { at: new Date().toISOString(), rev: state.rev ?? 0, items });
+
+  for (const slug of new Set(items.filter((one) => one.kind === 'versions').map((one) => one.project))) {
+    await attributeVersions(slug);
+  }
 }
 
+// 监听器本身可能中途失效（Windows 递归监听缓冲区溢出会抛 error 然后静默停摆），
+// 所以：挂 error → 记日志 → 隔一会儿重建 → 重建成功让客户端整体重拉一次。
+// MOSS_NO_WATCH=1 可以彻底关掉监听（排查用；关掉后网页只能靠任务事件 + 轮询）。
+const NO_WATCH = process.env.MOSS_NO_WATCH === '1';
+let watcher = null;
+let watchRetry = null;
+
 function startArchiveWatch() {
+  if (NO_WATCH) {
+    console.error('[watch] 已按 MOSS_NO_WATCH=1 关闭文件监听');
+    return false;
+  }
   try {
-    watch(ARCHIVE, { recursive: true }, (_event, filename) => {
+    watcher = watch(ARCHIVE, { recursive: true }, (_event, filename) => {
       const hit = classifyPath(filename);
       if (!hit) return;
       pendingChanges.set(`${hit.project}|${hit.page || ''}|${hit.kind}`, hit);
       if (watchTimer) clearTimeout(watchTimer);
       watchTimer = setTimeout(flushChanges, WATCH_DEBOUNCE);
+    });
+    watcher.on('error', (err) => {
+      console.error(`[watch] 监听出错，准备重建：${err.message}`);
+      try {
+        watcher?.close();
+      } catch {
+        /* 已经废了 */
+      }
+      watcher = null;
+      if (watchRetry) return;
+      watchRetry = setTimeout(() => {
+        watchRetry = null;
+        if (startArchiveWatch()) bus.emit('resync', { reason: 'watch-restarted', at: new Date().toISOString() });
+      }, 3000);
     });
     return true;
   } catch (err) {
@@ -190,13 +283,48 @@ function sse(res) {
 
 const safe = (name) => String(name).replace(/[^a-zA-Z0-9._-]/g, '');
 
+/**
+ * 存档指纹：只读 stat（不读内容），文件一变指纹就变。
+ * 客户端每几秒比对一次，万一 fs.watch 漏事件也能自己发现该刷新了。
+ */
+async function statLine(file) {
+  try {
+    const info = await stat(file);
+    return `${info.size}:${Math.round(info.mtimeMs)}`;
+  } catch {
+    return '-';
+  }
+}
+
+/** 页面文件的修改时间：直接改 JSON（不经过 savePage）时 rev 不变，得靠它认出来 */
+async function pageMtime(slug, pageId) {
+  try {
+    const info = await stat(join(ARCHIVE, 'projects', slug, 'pages', `${pageId}.json`));
+    return Math.round(info.mtimeMs);
+  } catch {
+    return 0;
+  }
+}
+
+async function revisionStamp(slug) {
+  const slugs = slug ? [slug] : (await listProjects(ARCHIVE).catch(() => [])).map((p) => p.slug);
+  const parts = [];
+  for (const one of slugs) {
+    const base = join(ARCHIVE, 'projects', one);
+    parts.push(await statLine(join(base, 'versions.json')));
+    const files = await readdir(join(base, 'pages')).catch(() => []);
+    for (const file of files.sort()) parts.push(await statLine(join(base, 'pages', file)));
+  }
+  return createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 12);
+}
+
 // ---------------------------------------------------------------- 路由
 
 async function route(req, res, url) {
   const path = decodeURIComponent(url.pathname);
   const method = req.method;
 
-  if (path === '/api/health') return json(res, 200, { ok: true, archive: ARCHIVE, version: '2.0.0' });
+  if (path === '/api/health') return json(res, 200, { ok: true, archive: ARCHIVE, version: VERSION });
 
   if (path === '/api/config') {
     if (method === 'GET') return json(res, 200, await readConfig(CONFIG_DIR));
@@ -257,21 +385,88 @@ async function route(req, res, url) {
 
   if (path === '/api/ack' && method === 'POST') return json(res, 200, await ack(ARCHIVE));
 
-  if (path === '/api/jobs' && method === 'GET') return json(res, 200, { jobs: jobs.slice(-30).reverse() });
+  // 任务列表：网页只读，队列由服务器内部推进
+  if ((path === '/api/tasks' || path === '/api/jobs') && method === 'GET') {
+    const project = url.searchParams.get('project') || '';
+    const limit = Math.min(200, Number(url.searchParams.get('limit')) || 50);
+    const list = tasks.list(limit).filter((task) => !project || task.project === project);
+    const out = { tasks: list, active: tasks.active(), seq: tasks.lastSeq() };
+    return json(res, 200, path === '/api/jobs' ? { ...out, jobs: out.tasks } : out);
+  }
 
-  if (path === '/api/jobs/stream' && method === 'GET') {
+  // CLI 播报：出图开始 / 心跳 / 结束。这是「渲染中也能看到任务」的来源。
+  if (path === '/api/tasks/external' && method === 'POST') {
+    const payload = await body(req);
+    const op = String(payload.op || '');
+    const slug = safe(payload.project || '');
+    const pageId = safe(payload.page || '');
+
+    if (op === 'start') {
+      if (!slug || !pageId) return fail(res, 400, '缺少 project / page');
+      const page = await getPage(ARCHIVE, slug, pageId).catch(() => null);
+      const task = tasks.announce({
+        externalId: String(payload.externalId || ''),
+        project: slug,
+        page: pageId,
+        index: page?.index,
+        title: page?.title || '',
+        kind: payload.kind === 'edit' ? 'edit' : 'render',
+        prompt: payload.prompt ? String(payload.prompt).slice(0, 200) : undefined,
+      });
+      return json(res, 201, { id: task.id });
+    }
+
+    if (op === 'beat') {
+      const id = String(payload.id || '');
+      if (!id || !tasks.get(id)) return fail(res, 404, '任务不存在');
+      tasks.beat(id, Number.isFinite(payload.progress) ? { progress: Number(payload.progress) } : {});
+      return json(res, 200, { ok: true });
+    }
+
+    if (op === 'done') {
+      const id = String(payload.id || '');
+      if (!id || !tasks.get(id)) return fail(res, 404, '任务不存在');
+      tasks.finish(id, {
+        ...(payload.versionId ? { versionId: String(payload.versionId) } : {}),
+        ...(payload.image ? { image: String(payload.image) } : {}),
+        ...(Number.isFinite(payload.seed) ? { seed: Number(payload.seed) } : {}),
+      });
+      return json(res, 200, { ok: true });
+    }
+
+    if (op === 'fail') {
+      const id = String(payload.id || '');
+      if (!id || !tasks.get(id)) return fail(res, 404, '任务不存在');
+      tasks.fail(id, payload.error || '出图失败');
+      return json(res, 200, { ok: true });
+    }
+
+    return fail(res, 400, `不认识的 op：${op || '（空）'}`);
+  }
+
+  // 存档指纹：SSE 万一把事件漏了，客户端靠它发现「该刷新了」
+  if (path === '/api/revision' && method === 'GET') {
+    const project = safe(url.searchParams.get('project') || '');
+    return json(res, 200, { stamp: await revisionStamp(project), active: tasks.active() });
+  }
+
+  if ((path === '/api/stream' || path === '/api/jobs/stream') && method === 'GET') {
     const stream = sse(res);
-    const onJob = (job) => stream.send('job', job);
+    const onTask = (task) => stream.send('task', task);
     const onArchive = (change) => stream.send('archive', change);
-    bus.on('job', onJob);
+    // 监听器重建之类的事会让客户端整体重拉一次
+    const onResync = (info) => stream.send('resync', info);
+    bus.on('task', onTask);
     bus.on('archive', onArchive);
-    for (const job of jobs.slice(-20)) stream.send('job', job);
+    bus.on('resync', onResync);
+    stream.send('snapshot', { tasks: tasks.list(50), active: tasks.active(), seq: tasks.lastSeq() });
     // 长连接别被中间层掐掉
     const ping = setInterval(() => res.write(':ping\n\n'), 15000);
     req.on('close', () => {
       clearInterval(ping);
-      bus.off('job', onJob);
+      bus.off('task', onTask);
       bus.off('archive', onArchive);
+      bus.off('resync', onResync);
     });
     return;
   }
@@ -340,6 +535,7 @@ async function route(req, res, url) {
         if (Array.isArray(payload.canvas)) project.canvas = payload.canvas;
         if (payload.params) project.params = { ...(project.params || {}), ...payload.params };
         if (Array.isArray(payload.characters)) project.characters = normalizeCharacters(payload.characters);
+        if (Array.isArray(payload.chapters)) project.chapters = payload.chapters;
         await saveProject(ARCHIVE, project);
         return json(res, 200, project);
       }
@@ -347,6 +543,44 @@ async function route(req, res, url) {
         await removeProject(ARCHIVE, slug);
         return json(res, 200, { ok: true });
       }
+    }
+
+
+    if (rest === 'export-video' && method === 'POST') {
+      const payload = await body(req);
+      const chapterId = String(payload.chapter || '');
+      const pages = await listPages(ARCHIVE, slug);
+      const versions = await getVersions(ARCHIVE, slug);
+      const ch = (project.chapters || []).find((c) => c.id === chapterId);
+      const ids = ch ? ch.pages : pages.map((x) => x.id);
+      const byId = new Map(pages.map((x) => [x.id, x]));
+      const { execFile } = await import('node:child_process');
+      const { promisify } = await import('node:util');
+      const run = promisify(execFile);
+      const outDir = join(ARCHIVE, 'projects', slug, 'exports');
+      await mkdir(outDir, { recursive: true });
+      const outName = `${chapterId || 'all'}.mp4`;
+      const segments = [];
+      for (const pid of ids) {
+        const page = byId.get(pid); if (!page) continue;
+        const cur = currentOf(versions, pid);
+        const img = versions.items.find((v) => v.id === cur)?.image || '';
+        if (!img) continue;
+        const imgFile = join(ARCHIVE, 'projects', slug, 'images', img.split('/').pop());
+        const audioFile = page.audio ? join(ARCHIVE, 'projects', slug, 'audio', page.audio.split('/').pop()) : '';
+        const seg = join(outDir, `seg-${pid}.mp4`);
+        const args = ['-y', '-loop', '1', '-i', imgFile];
+        if (audioFile && existsSync(audioFile)) args.push('-i', audioFile, '-c:a', 'aac', '-shortest');
+        else args.push('-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-t', '3', '-c:a', 'aac');
+        args.push('-vf', 'scale=768:1280:force_original_aspect_ratio=decrease,pad=768:1280:(ow-iw)/2:(oh-ih)/2,format=yuv420p', '-r', '24', '-c:v', 'libx264', seg);
+        await run('ffmpeg', args);
+        segments.push(seg);
+      }
+      if (!segments.length) return fail(res, 400, '本章还没有可导出的页面');
+      const listFile = join(outDir, 'list.txt');
+      await writeFile(listFile, segments.map((x) => `file '${x}'`).join('\n'));
+      await run('ffmpeg', ['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', join(outDir, outName)]);
+      return json(res, 200, { ok: true, url: `/media/${slug}/exports/${outName}` });
     }
 
     if (rest === 'pages') {
@@ -389,32 +623,29 @@ async function route(req, res, url) {
       if (action === 'render' && method === 'POST') {
         const payload = await body(req);
         const config = await readConfig(CONFIG_DIR);
-        const job = { id: `job_${Date.now().toString(36)}`, page: page.id, index: page.index, kind: 'render', status: 'running', progress: 0, at: new Date().toISOString() };
-        jobs.push(job);
-        if (jobs.length > 60) jobs.shift();
-        bus.emit('job', { ...job });
-        renderPage({
-          dir: ARCHIVE,
-          configDir: CONFIG_DIR,
-          slug,
-          project,
-          page,
-          config,
-          opts: payload,
-          onProgress: (p) => {
-            job.progress = p?.max ? Math.round((p.value / p.max) * 100) : job.progress;
-            bus.emit('job', { ...job });
-          },
-        })
-          .then((result) => {
-            Object.assign(job, { status: 'done', progress: 100, image: result.image, seed: result.seed, ms: result.ms });
-            bus.emit('job', { ...job });
-          })
-          .catch((err) => {
-            Object.assign(job, { status: 'error', error: err.message });
-            bus.emit('job', { ...job });
+        if (tasks.activeFor(slug, page.id)) return fail(res, 409, '这一页已经有一个生成任务在排队或正在跑了');
+        const task = tasks.add({
+          project: slug,
+          page: page.id,
+          index: page.index,
+          title: page.title || '',
+          kind: 'render',
+          source: 'web',
+        });
+        tasks.enqueue(task, async (_task, ctx) => {
+          const result = await renderPage({
+            dir: ARCHIVE,
+            configDir: CONFIG_DIR,
+            slug,
+            project,
+            page,
+            config,
+            opts: payload,
+            onProgress: (p) => ctx.progress(p?.max ? Math.round((p.value / p.max) * 100) : 0),
           });
-        return json(res, 202, { jobId: job.id });
+          return { image: result.image, seed: result.seed, versionId: result.version?.id };
+        });
+        return json(res, 202, { task: tasks.get(task.id) });
       }
 
       if (action === 'edit' && method === 'POST') {
@@ -423,61 +654,49 @@ async function route(req, res, url) {
         const config = await readConfig(CONFIG_DIR);
         const overlay = decodeDataUrl(payload.overlay);
         if (payload.overlay && !overlay) return fail(res, 400, '涂鸦图格式不对：要 data:image/png;base64,…');
-        const job = {
-          id: `job_${Date.now().toString(36)}`,
+        if (tasks.activeFor(slug, page.id)) return fail(res, 409, '这一页已经有一个任务在排队或正在跑了');
+        const task = tasks.add({
+          project: slug,
           page: page.id,
           index: page.index,
+          title: page.title || '',
           kind: 'edit',
+          source: 'web',
           prompt: String(payload.prompt || ''),
           marks: Array.isArray(payload.marks) ? payload.marks.length : 0,
-          status: 'running',
-          progress: 0,
-          at: new Date().toISOString(),
-        };
-        jobs.push(job);
-        if (jobs.length > 60) jobs.shift();
-        bus.emit('job', { ...job });
-        editPage({
-          dir: ARCHIVE,
-          configDir: CONFIG_DIR,
-          slug,
-          project,
-          page,
-          config,
-          opts: {
-            prompt: payload.prompt,
-            seed: payload.seed,
-            marks: payload.marks,
-            ...(overlay ? { overlay: overlay.buffer, overlayExt: overlay.ext } : {}),
-          },
-          onProgress: (p) => {
-            job.progress = p?.max ? Math.round((p.value / p.max) * 100) : job.progress;
-            bus.emit('job', { ...job });
-          },
-        })
-          .then((result) => {
-            Object.assign(job, { status: 'done', progress: 100, image: result.image, base: result.base, versionId: result.version?.id, ms: result.ms });
-            bus.emit('job', { ...job });
-          })
-          .catch((err) => {
-            Object.assign(job, { status: 'error', error: err.message });
-            bus.emit('job', { ...job });
+        });
+        tasks.enqueue(task, async (_task, ctx) => {
+          const result = await editPage({
+            dir: ARCHIVE,
+            configDir: CONFIG_DIR,
+            slug,
+            project,
+            page,
+            config,
+            opts: {
+              prompt: payload.prompt,
+              seed: payload.seed,
+              marks: payload.marks,
+              ...(overlay ? { overlay: overlay.buffer, overlayExt: overlay.ext } : {}),
+            },
+            onProgress: (p) => ctx.progress(p?.max ? Math.round((p.value / p.max) * 100) : 0),
           });
-        return json(res, 202, { jobId: job.id });
+          return { image: result.image, base: result.base, versionId: result.version?.id };
+        });
+        return json(res, 202, { task: tasks.get(task.id) });
       }
 
       if (method === 'GET') {
         const store = await getVersions(ARCHIVE, slug);
         const items = store.items.filter((v) => v.page === page.id);
-        // 修图用「当前采用的那一版」；另外给一个「推荐从哪版改」的提示（渲染版）
+        // 修图用「当前采用的那一版」
         const base = sourceVersion(store, page.id);
-        const recommend = recommendedVersion(store, page.id);
         return json(res, 200, {
           page,
           versions: items,
           current: currentOf(store, page.id),
           editBase: base ? { id: base.id, image: base.image, kind: base.kind || 'render' } : null,
-          editRecommend: recommend ? { id: recommend.id, image: recommend.image } : null,
+          mtime: await pageMtime(slug, page.id),
         });
       }
       if (method === 'PUT') {
@@ -494,7 +713,7 @@ async function route(req, res, url) {
           next.items = [...map.values()];
         }
         const saved = await savePage(ARCHIVE, slug, next, { actor: 'web' });
-        return json(res, 200, saved.page);
+        return json(res, 200, { ...saved.page, mtime: await pageMtime(slug, page.id) });
       }
       if (method === 'DELETE') {
         await removePage(ARCHIVE, slug, page.id);
@@ -506,6 +725,8 @@ async function route(req, res, url) {
   if (path.startsWith('/media/')) {
     const parts = path.split('/').filter(Boolean);
     const slug = safe(parts[1]);
+    if (parts[2] === 'audio' && parts[3]) return sendFile(res, join(ARCHIVE, 'projects', slug, 'audio', safe(parts[3])));
+    if (parts[2] === 'exports' && parts[3]) return sendFile(res, join(ARCHIVE, 'projects', slug, 'exports', safe(parts[3])));
     const file = safe(parts[2]);
     return sendFile(res, join(ARCHIVE, 'projects', slug, 'images', file));
   }
@@ -553,8 +774,6 @@ function importmap(vendored) {
 
 const server = createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-  // 自己写存档不算「外部改动」，别推给自己
-  if (req.method !== 'GET' && req.method !== 'HEAD') markSelfWrite();
   try {
     const handled = await route(req, res, url);
     if (handled !== false) return;
@@ -570,10 +789,37 @@ const server = createServer(async (req, res) => {
 
 await ensureConfig(CONFIG_DIR);
 await ensureArchive(ARCHIVE);
+// 先记下现有版本号，之后新增的才算「外部出的图」
+await seedVersions();
 startArchiveWatch();
+
+// 外部任务的心跳看门狗：CLI 崩了别让浮窗永远停在「生成中…」
+setInterval(() => {
+  if (tasks.sweep()) bus.emit('task-dirty');
+}, 5000).unref();
+
+// CLI 靠这个文件找到预览服务器（播报出图进度用）
+const SERVER_INFO = join(ARCHIVE, 'server.json');
+async function writeServerInfo() {
+  try {
+    await writeFile(SERVER_INFO, `${JSON.stringify({ url: `http://${HOST}:${PORT}`, port: PORT, pid: process.pid, at: new Date().toISOString() }, null, 2)}\n`, 'utf8');
+  } catch (err) {
+    console.error(`[server] 写 server.json 失败（CLI 播报会退化）：${err.message}`);
+  }
+}
+async function clearServerInfo() {
+  try {
+    const info = JSON.parse(await readFile(SERVER_INFO, 'utf8'));
+    if (info?.pid === process.pid) await rm(SERVER_INFO, { force: true });
+  } catch {
+    /* 没有就算了 */
+  }
+}
+
 server.listen(PORT, HOST, async () => {
   const config = await readConfig(CONFIG_DIR);
   const state = await readState(ARCHIVE);
+  await writeServerInfo();
   console.log('');
   console.log(`  MOSS 漫画预览  http://${HOST}:${PORT}`);
   console.log(`  配置 ${CONFIG_DIR}`);
@@ -590,5 +836,9 @@ server.on('error', (err) => {
   throw err;
 });
 
-for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => server.close(() => process.exit(0)));
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    void clearServerInfo().finally(() => server.close(() => process.exit(0)));
+  });
+}
 

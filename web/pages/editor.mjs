@@ -14,6 +14,7 @@ import {
   useMemo,
   toast,
   cls,
+  isTypingTarget,
   setApp,
   useApp,
 
@@ -24,19 +25,25 @@ import ItemForm from '../components/item-form.mjs';
 import { TYPES, itemType } from '../../config/manga.mjs';
 import { PromptPanel, HistoryPanel, ChangesPanel } from '../components/workbench.mjs';
 import EditModal from '../components/edit-modal.mjs';
-import { exportLongImage, exportPdf } from '../components/export.mjs';
+import { exportLongImage, exportPdf, exportZip, pagesInRange } from '../components/export.mjs';
 import { compilePage } from '../../core/compile.mjs';
+import { useLivePage } from '../realtime.mjs';
+import { openDock, trackTask, useTaskForPage } from '../tasks.mjs';
 import { createItem } from '../../core/manga-doc.mjs';
-
-const STYLE_LABELS = [
-  ['mono', '黑白网点'],
-  ['color', '彩色'],
-  ['sketch', '线稿'],
-];
 
 // 格子底色的不透明度：存在浏览器里，所有页面、下次打开都沿用
 const FILL_ALPHA_KEY = 'moss.fillAlpha';
 const DEFAULT_FILL_ALPHA = 0.5;
+// 左侧工作台的收起状态也记在浏览器里
+const WB_COLLAPSED_KEY = 'moss.wbCollapsed';
+
+function readWbCollapsed() {
+  try {
+    return localStorage.getItem(WB_COLLAPSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 function readFillAlpha() {
   try {
@@ -62,38 +69,75 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
   // 修图真正会拿来当参考的那一版（永远是渲染版，由服务端算好）
   const [editBase, setEditBase] = useState(null);
   // 推荐从哪一版改（渲染版），只是提示
-  const [editRecommend, setEditRecommend] = useState(null);
   const [current, setCurrent] = useState('');
   const [selection, setSelection] = useState(null);
   const [tab, setTab] = useState('prompt');
-  const [gen, setGen] = useState(null);
-  const [busyGen, setBusyGen] = useState(false);
   const [fitScale, setFitScale] = useState(0.55);
   const [zoom, setZoom] = useState(1);
   const [showBoxes, setShowBoxes] = useState(true);
-  const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [dockCollapsed, setDockCollapsedState] = useState(readWbCollapsed);
+  // 工具栏「视图」是 hover 展开的小面板：缩放 / 底色 / 网格
+  const [viewOpen, setViewOpen] = useState(false);
+  const viewTimer = useRef(null);
   const [grid, setGrid] = useState(4);
   const [fillAlpha, setFillAlphaState] = useState(readFillAlpha);
   const [changes, setChanges] = useState(null);
   const [showExport, setShowExport] = useState(false);
-  const [exporting, setExporting] = useState('');
+  // 导出范围：页码，两端都含
+  const [exportRange, setExportRange] = useState({ from: 1, to: 1 });
+  const [exporting, setExporting] = useState(false);
+  // 导出形式：长图 PNG / 每页一张 PDF / 每页一张 PNG 的 ZIP；PDF 才有密码，密码只在内存里
+  const [exportKind, setExportKind] = useState('pdf');
+  const [exportPassword, setExportPassword] = useState('');
   // 修图：点按钮开弹窗，弹窗里画框/涂鸦 + 写指令
   const [editOpen, setEditOpen] = useState(false);
-  // 外部改动来了但手上有未保存的编辑 → 先提示，不覆盖
-  const [external, setExternal] = useState('');
+  // 手机端底部导航：'' = 只看画布，pages / inspect / workbench = 对应面板从底部弹出
+  const [mobilePanel, setMobilePanel] = useState('');
 
   const stageRef = useRef(null);
   const pageRef = useRef(null);
   const saveTimer = useRef(null);
   const dirtyRef = useRef(false);
-  const jobsRef = useRef({});
+  const savingRef = useRef(false);
+  // 页面文件的 mtime：直接改 JSON 时 rev 不变，靠它判断「是不是新的」
+  const pageMtimeRef = useRef(0);
   const createdFirst = useRef(false);
   const history = useRef([]);
   const clipboard = useRef(null);
+  const railListRef = useRef(null);
 
   useEffect(() => {
     pageRef.current = page;
   }, [page]);
+
+  // 直接刷新到第 38 页时，把左栏里的当前页滚进视野——不然还得手动翻
+  useEffect(() => {
+    const list = railListRef.current;
+    if (!list) return;
+    const current = list.querySelector('.pg.on');
+    if (!current) return;
+    const outer = list.getBoundingClientRect();
+    const box = current.getBoundingClientRect();
+    // 还没布局出来（宽高为 0）就别算了，否则会滚到一个奇怪的位置
+    if (!outer.height || !box.height) return;
+    // 已经在视野里就一动不动，免得遮住用户自己翻到的位置
+    if (box.top >= outer.top && box.bottom <= outer.bottom) return;
+    list.scrollTop += box.top - outer.top - (outer.height - box.height) / 2;
+  }, [page?.id, pages.length]);
+
+  // Agent / CLI 改完存档后自动跟上：先比 rev，本地有未保存改动就等保存完再拉
+  const flushLive = useLivePage({
+    projectId,
+    pageId,
+    pageRef,
+    dirtyRef,
+    savingRef,
+    mtimeRef: pageMtimeRef,
+    reloadPage: (id) => reloadPage(id),
+    reloadVersions: (id) => reloadVersions(id),
+    refreshProject: () => loadProject(),
+    refreshPages: () => refreshPages(),
+  });
 
   function setFillAlpha(value) {
     setFillAlphaState(value);
@@ -102,6 +146,40 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
     } catch {
       /* 存不了就只在本次会话里生效 */
     }
+  }
+
+  function setDockCollapsed(value) {
+    setDockCollapsedState(value);
+    try {
+      localStorage.setItem(WB_COLLAPSED_KEY, value ? '1' : '0');
+    } catch {
+      /* 同上 */
+    }
+  }
+
+  // 「视图」面板：鼠标移到上面就展开，移开稍等再收，免得来回穿缝隙时闪
+  function openView() {
+    if (viewTimer.current) clearTimeout(viewTimer.current);
+    viewTimer.current = null;
+    setViewOpen(true);
+  }
+
+  function scheduleCloseView() {
+    if (viewTimer.current) clearTimeout(viewTimer.current);
+    viewTimer.current = setTimeout(() => setViewOpen(false), 180);
+  }
+
+  useEffect(() => () => viewTimer.current && clearTimeout(viewTimer.current), []);
+
+  /** 项目变了（Agent 改角色表、项目设置）时也要跟上 */
+  function loadProject() {
+    return api(`/api/projects/${projectId}`)
+      .then((proj) => {
+        setProject(proj);
+        setApp({ project: proj });
+        return proj;
+      })
+      .catch(() => null);
   }
 
   useEffect(() => {
@@ -136,13 +214,12 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
         setVersions(data.versions || []);
         setCurrent(data.current || '');
         setEditBase(data.editBase || null);
-        setEditRecommend(data.editRecommend || null);
+        pageMtimeRef.current = Number(data.mtime || 0);
         setApp({ page: data.page });
         setSelection(null);
         history.current = [];
         dirtyRef.current = false;
-        setExternal('');
-        restoreJob(data.page.id);
+        savingRef.current = false;
       })
       .catch((err) => toast(err.message, 'bad'));
     return () => {
@@ -166,8 +243,9 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
     const el = stageRef.current;
     if (!el || !page) return;
     const fit = () => {
-      const w = el.clientWidth - 48;
-      const h = el.clientHeight - 48;
+      const pad = el.clientWidth < 600 ? 20 : 48;
+      const w = el.clientWidth - pad;
+      const h = el.clientHeight - pad;
       setFitScale(Math.max(0.16, Math.min(w / page.size[0], h / page.size[1])));
     };
     fit();
@@ -176,77 +254,18 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
     return () => ro.disconnect();
   }, [page?.size?.[0], page?.size?.[1], page]);
 
-  useEffect(() => {
-    const es = new EventSource('/api/jobs/stream');
-    es.addEventListener('job', (event) => {
-      let job;
-      try {
-        job = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-      // 先按页记下来，切走再切回来还能看到这一页的状态
-      jobsRef.current[job.page] = job;
-      const cur = pageRef.current;
-      if (!cur || job.page !== cur.id) return;
-      setGen(job);
-      if (job.status === 'done') {
-        setBusyGen(false);
-        if (job.kind === 'edit') setEditOpen(false);
-        toast(job.kind === 'edit' ? '修图完成' : '生成完成');
-        reloadPage(cur.id);
-        refreshPages();
-      } else if (job.status === 'error') {
-        setBusyGen(false);
-        toast(job.error || (job.kind === 'edit' ? '修图失败' : '生成失败'), 'bad');
-      }
-    });
-
-    // 外部改动（CLI 出图、Agent 改页面 JSON）由服务器看目录后推过来
-    es.addEventListener('archive', (event) => {
-      let change;
-      try {
-        change = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-      const items = (change.items || []).filter((item) => item.project === projectId);
-      if (!items.length) return;
-
-      const cur = pageRef.current;
-      const touchesPage = items.some(
-        (item) => item.kind === 'project' || item.kind === 'versions' || (item.kind === 'page' && item.page === cur?.id)
-      );
-      if (!touchesPage) {
-        refreshPages();
-        return;
-      }
-      // 手上有没保存的改动 / 正在拖：不覆盖，给个提示让人自己决定
-      if (dirtyRef.current || saveTimer.current) {
-        setExternal(change.at || '');
-        return;
-      }
-      setExternal('');
-      if (cur) reloadPage(cur.id);
-      refreshPages();
-    });
-
-    return () => es.close();
-  }, [projectId]);
-
   // ---- 快捷键
   useEffect(() => {
     const onKey = (e) => {
-      const tag = (e.target?.tagName || '').toLowerCase();
-      const typing = tag === 'input' || tag === 'textarea' || e.target?.isContentEditable;
       const mod = e.ctrlKey || e.metaKey;
+      // 正在打字就把快捷键让回去：Ctrl+Z 撤销刚打的字，别撤销画布上的格子
+      if (isTypingTarget(e.target)) return;
 
       if (mod && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         undo();
         return;
       }
-      if (typing) return;
       if (mod && e.key.toLowerCase() === 'c') {
         copySelected();
         return;
@@ -283,7 +302,6 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
         setVersions(data.versions || []);
         setCurrent(data.current || '');
         setEditBase(data.editBase || null);
-        setEditRecommend(data.editRecommend || null);
       })
       .catch(() => {});
   }
@@ -303,38 +321,9 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
         setVersions(data.versions || []);
         setCurrent(data.current || '');
         setEditBase(data.editBase || null);
-        setEditRecommend(data.editRecommend || null);
+        pageMtimeRef.current = Number(data.mtime || 0);
       })
       .catch(() => {});
-  }
-
-  /** 切回某一页时恢复它的生成状态：先用手上记着的，再以服务器的任务列表为准 */
-  function restoreJob(id) {
-    const known = jobsRef.current[id];
-    setGen(known || null);
-    setBusyGen(Boolean(known && (known.status === 'queued' || known.status === 'running')));
-
-    api('/api/jobs')
-      .then(({ jobs }) => {
-        if (pageRef.current?.id !== id) return;
-        const latest = (jobs || []).find((job) => job.page === id);
-        if (!latest) return;
-        jobsRef.current[id] = latest;
-        setGen(latest);
-        setBusyGen(latest.status === 'queued' || latest.status === 'running');
-      })
-      .catch(() => {});
-  }
-
-  /** 外部更新本来被未保存改动挡住了，用户点「刷新」= 放弃本地改动，拉最新的 */
-  function applyExternal() {
-    clearTimeout(saveTimer.current);
-    saveTimer.current = null;
-    dirtyRef.current = false;
-    setExternal('');
-    const cur = pageRef.current;
-    if (cur) reloadPage(cur.id);
-    refreshPages();
   }
 
   /** selection 统一形状：{ kind, id, ids }，id 是主选中项，ids 是全部选中 */
@@ -430,14 +419,22 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
   async function saveNow() {
     const cur = pageRef.current;
     if (!cur) return;
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = null;
+    savingRef.current = true;
     try {
       const saved = await apiPut(`/api/projects/${projectId}/pages/${cur.id}`, { ...cur, replaceItems: true });
       pageRef.current = saved;
+      pageMtimeRef.current = Number(saved.mtime || pageMtimeRef.current || 0);
       dirtyRef.current = false;
       setPage((prev) => (prev && prev.id === saved.id ? { ...prev, rev: saved.rev } : prev));
       refreshPages();
     } catch (err) {
       toast(err.message, 'bad');
+    } finally {
+      savingRef.current = false;
+      // 保存期间攒下的外部更新，现在可以取了
+      flushLive();
     }
   }
 
@@ -457,14 +454,12 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
       onOpenSettings?.();
       return;
     }
-    setBusyGen(true);
     try {
       const res = await apiPost(`/api/projects/${projectId}/pages/${page.id}/render`, {});
-      const started = { page: page.id, status: 'running', progress: 0, id: res.jobId };
-      jobsRef.current[page.id] = started;
-      setGen(started);
+      trackTask(res.task);
+      openDock();
+      toast(`已提交生成任务 · 第 ${page.index} 页`);
     } catch (err) {
-      setBusyGen(false);
       toast(err.message, 'bad');
     }
   }
@@ -472,17 +467,16 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
   /** 修图：弹窗里框好区域、写好指令，交给编辑模型，改完存新版本 */
   async function startEdit({ prompt: request, overlay, marks }) {
     if (!page || !request || generating) return;
-    setBusyGen(true);
     try {
       const res = await apiPost(`/api/projects/${projectId}/pages/${page.id}/edit`, {
         prompt: request,
         ...(overlay ? { overlay, marks } : {}),
       });
-      const started = { page: page.id, kind: 'edit', status: 'running', progress: 0, id: res.jobId, prompt: request };
-      jobsRef.current[page.id] = started;
-      setGen(started);
+      trackTask(res.task);
+      openDock();
+      setEditOpen(false);
+      toast(`已提交修图任务 · 第 ${page.index} 页`);
     } catch (err) {
-      setBusyGen(false);
       toast(err.message, 'bad');
     }
   }
@@ -540,9 +534,9 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
     }
   }
 
-  async function collectExportItems() {
+  async function collectExportItems(from, to) {
     const items = [];
-    for (const p of pages) {
+    for (const p of pagesInRange(pages, from, to)) {
       const data = await api(`/api/projects/${projectId}/pages/${p.id}`);
       const list = (data.versions || []).filter((v) => v.page === p.id);
       const picked = list.find((v) => v.id === data.current) || list.slice(-1)[0];
@@ -551,17 +545,38 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
     return items;
   }
 
-  async function doExport(kind) {
-    setExporting(kind);
+  /** 打开导出弹窗：范围默认整本 */
+  function openExport() {
+    const indexes = pages.map((p) => Number(p.index)).filter(Number.isFinite);
+    setExportRange({
+      from: indexes.length ? Math.min(...indexes) : 1,
+      to: indexes.length ? Math.max(...indexes) : 1,
+    });
+    setShowExport(true);
+  }
+
+  /** 导出文件名：项目名 + 页码范围，避免不同区间导出互相覆盖 */
+  function exportName(from, to) {
+    const base = project?.name || 'chapter';
+    if (from === to) return `${base} p${String(from).padStart(2, '0')}`;
+    return `${base} p${String(from).padStart(2, '0')}-p${String(to).padStart(2, '0')}`;
+  }
+
+  /** 导出：按弹窗里选的格式和页码走，PDF 才带密码 */
+  async function doExport() {
+    const from = Math.min(exportRange.from, exportRange.to);
+    const to = Math.max(exportRange.from, exportRange.to);
+    setExporting(true);
     try {
-      const items = await collectExportItems();
-      if (kind === 'long') await exportLongImage(items, project?.name || 'chapter');
-      else await exportPdf(items, project?.name || 'chapter');
+      const items = await collectExportItems(from, to);
+      if (exportKind === 'long') await exportLongImage(items, exportName(from, to));
+      else if (exportKind === 'zip') await exportZip(items, exportName(from, to));
+      else await exportPdf(items, exportName(from, to), { password: exportPassword });
       setShowExport(false);
     } catch (err) {
       toast(err.message, 'bad');
     } finally {
-      setExporting('');
+      setExporting(false);
     }
   }
 
@@ -575,8 +590,11 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
   const selected = selection ? page.items.find((it) => it.id === selection.id) : null;
   const version = versions.find((v) => v.id === current) || versions.slice(-1)[0];
   const image = version?.image || '';
-  const generating = busyGen || Boolean(gen && (gen.status === 'queued' || gen.status === 'running'));
-  const editing = Boolean(generating && gen?.kind === 'edit');
+  // 本页的生成状态由任务队列决定（store 里是服务器镜像）
+  const pageTask = useTaskForPage(page?.id);
+  const generating = Boolean(pageTask && (pageTask.status === 'queued' || pageTask.status === 'running'));
+  const editing = Boolean(generating && pageTask.kind === 'edit');
+  const queuedHere = Boolean(generating && pageTask.status === 'queued');
   const canEdit = Boolean(config?.edit?.name);
   const scale = fitScale * zoom;
 
@@ -615,16 +633,83 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
     mutate((cur) => ({ ...cur, items: cur.items.map((it) => (it.id === id ? { ...it, ...patch } : it)) }));
   }
 
-  return html`<div class="editor">
+  // ------------------------------------------------ 左侧工作台（提示词 / 历史 / 变更）
+  // 收起后只剩一列竖排页签，点哪个就展开并切过去。
+  const TABS = [
+    ['prompt', '提示词'],
+    ['history', '历史'],
+    ['changes', '变更'],
+  ];
+
+  function tabBadge(key) {
+    if (key === 'prompt') {
+      if (errors.length) return html`<span class="badge">${errors.length}</span>`;
+      if (warns.length) return html`<span class="badge warn">${warns.length}</span>`;
+      return null;
+    }
+    if (key === 'history') return html`<span class="badge warn">${versions.length}</span>`;
+    return null;
+  }
+
+  function openTab(key) {
+    setTab(key);
+    if (key === 'changes') loadChanges();
+    setDockCollapsed(false);
+  }
+
+  const workbenchBody =
+    tab === 'prompt'
+      ? html`<${PromptPanel} compiled=${compiled} warnings=${warnings} />`
+      : tab === 'history'
+        ? html`<${HistoryPanel} versions=${versions} current=${current} onPick=${pickVersion} />`
+        : html`<${ChangesPanel} changes=${changes} onReload=${loadChanges} onAck=${confirmChanges} />`;
+
+  // 导出弹窗用的一行摘要：选了多少页、有没有没图会被跳过
+  const exportSorted = [...pages].sort((a, b) => a.index - b.index);
+  const exportPicked = pagesInRange(exportSorted, exportRange.from, exportRange.to);
+  const exportWithImage = exportPicked.filter((p) => p.cover).length;
+  const exportMissing = exportPicked.length - exportWithImage;
+  const exportSummary = exportWithImage
+    ? `将导出 ${exportWithImage} 页${exportMissing ? `（${exportMissing} 页还没图，会跳过）` : ''}`
+    : exportPicked.length
+      ? '这段页码里还没有图'
+      : '这个范围里没有页面';
+
+  function openMobilePanel(key) {
+    if (key === 'workbench') setDockCollapsed(false);
+    setMobilePanel((cur) => (cur === key ? '' : key));
+  }
+
+  // 章节分组：project.chapters 决定章序，页的 chapter 字段决定归属；没章节的页归「未分章」
+  const chapters = Array.isArray(currentProject?.chapters) ? currentProject.chapters : [];
+  const chapterTitle = (id) => chapters.find((c) => c.id === id)?.title || id;
+  const railGroups = [];
+  for (const ch of chapters) {
+    const byId = new Map(pages.map((p) => [p.id, p]));
+    const inChapter = (ch.pages || []).map((id) => byId.get(id)).filter(Boolean);
+    for (const p of pages) if (p.chapter === ch.id && !inChapter.includes(p)) inChapter.push(p);
+    if (inChapter.length) railGroups.push({ id: ch.id, title: ch.title, pages: inChapter });
+  }
+  const ungrouped = pages.filter((p) => !p.chapter || !chapters.some((c) => c.id === p.chapter));
+  if (ungrouped.length) railGroups.push({ id: '', title: chapters.length ? '未分章' : '', pages: ungrouped });
+  const currentChapter = page?.chapter ? chapterTitle(page.chapter) : '';
+
+  return html`<div class="editor" data-panel=${mobilePanel}>
     <aside class="rail">
-      <div class="rail-head">PAGES<div class="spacer"></div>${pages.length}</div>
-      <div class="rail-list">
-        ${pages.map(
-          (p) => html`<div class=${cls('pg', p.id === page.id && 'on')} key=${p.id} onClick=${() => go(`/p/${projectId}/p/${p.id}`)}>
-            <span class="n">${String(p.index).padStart(2, '0')}</span>
-            <div class="thumb">
-              ${p.cover ? html`<img src=${p.cover} alt="" loading="lazy" />` : html`<span class="ghost">${p.items}项</span>`}
-            </div>
+      <div class="rail-head">章节<div class="spacer"></div>${pages.length} 页</div>
+      <div class="rail-list" ref=${railListRef}>
+        ${railGroups.map(
+          (group) => html`<div class="rail-chapter" key=${group.id || 'none'}>
+            ${group.title ? html`<div class="rail-chapter-head">${group.title}<span>${group.pages.length} 页</span></div>` : null}
+            ${group.pages.map(
+              (p, i) => html`<div class=${cls('pg', p.id === page.id && 'on')} key=${p.id} title=${p.title || ''} onClick=${() => { setMobilePanel(''); go(`/p/${projectId}/p/${p.id}`); }}>
+                <span class="n">${String(i + 1).padStart(2, '0')}</span>
+                <div class="thumb">
+                  ${p.cover ? html`<img src=${p.cover} alt="" loading="lazy" />` : html`<span class="ghost">${p.items}项</span>`}
+                </div>
+                <span class="pg-title">${p.title || ''}</span>
+              </div>`
+            )}
           </div>`
         )}
       </div>
@@ -634,150 +719,161 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
       </div>
     </aside>
 
+    ${dockCollapsed
+      ? html`<aside class="wb collapsed">
+          <button class="wb-expand" title="展开工作台" onClick=${() => setDockCollapsed(false)}>›</button>
+          ${TABS.map(
+            ([key, label]) => html`<div
+              class=${cls('wb-vtab', tab === key && 'on')}
+              key=${key}
+              title=${`展开并切到${label}`}
+              onClick=${() => openTab(key)}
+            >
+              <span class="vt">${label}</span>
+              ${tabBadge(key)}
+            </div>`
+          )}
+        </aside>`
+      : html`<aside class="wb">
+          <div class="wb-head">
+            ${TABS.map(
+              ([key, label]) => html`<div class=${cls('tab', tab === key && 'on')} key=${key} onClick=${() => openTab(key)}>
+                ${label}${tabBadge(key)}
+              </div>`
+            )}
+            <div class="spacer"></div>
+            <button class="wb-fold" title="收起工作台" onClick=${() => setDockCollapsed(true)}>‹</button>
+          </div>
+          <div class="wb-body">${workbenchBody}</div>
+          <div class="wb-foot" title=${version ? `${version.id} · seed ${version.seed}` : '还没有生成过'}>
+            ${version ? `${version.id} · seed ${version.seed}` : '还没有生成过'}
+          </div>
+        </aside>`}
+
     <section class="work">
       <div class="work-head">
         <input
-          class="input"
-          style="width:160px;border-color:var(--line);padding:2px 6px;font-size:12px"
+          class="input page-title-input"
           value=${page.title || ''}
           placeholder=${`第 ${page.index} 页`}
           onInput=${(e) => mutate({ title: e.currentTarget.value })}
         />
+        ${currentChapter ? html`<span class="tag">${currentChapter}</span>` : null}
         <span class="meta">${page.size[0]}×${page.size[1]} · ${page.items.length} 项 · rev ${page.rev}</span>
         ${errors.length
-          ? html`<span class="tag" style="background:#000;color:#fff">${errors.length} 个错误</span>`
+          ? html`<span class="tag" style="background:var(--danger);color:#fff">${errors.length} 个错误</span>`
           : warns.length
             ? html`<span class="tag">${warns.length} 个提醒</span>`
             : null}
-        ${external
-          ? html`<button class="btn sm inv" title="外部改动了这一页，点这里拉最新版本" onClick=${applyExternal}>外部已更新 · 刷新</button>`
-          : null}
         <div class="spacer"></div>
-        <label class="meta" style="display:flex;align-items:center;gap:5px" title="格子底色的不透明度，全站生效">
-          底色
-          <input
-            type="range"
-            min="0"
-            max="1"
-            step="0.05"
-            value=${fillAlpha}
-            style="width:70px"
-            onInput=${(e) => setFillAlpha(Number(e.currentTarget.value))}
-          />
-        </label>
-        <label class="meta" style="display:flex;align-items:center;gap:4px">网格
-          <select class="select" style="width:56px;padding:1px 14px 1px 4px;font-size:11px" value=${grid} onChange=${(e) => setGrid(Number(e.currentTarget.value))}>
-            ${[1, 2, 4, 8, 16].map((n) => html`<option value=${n}>${n}px</option>`)}
-          </select>
-        </label>
-        <button class=${cls('btn ghost', !showBoxes && 'inv')} onClick=${() => setShowBoxes((v) => !v)}>${showBoxes ? '隐藏框' : '显示框'}</button>
-        <button class="btn ghost" onClick=${undo} title="Ctrl+Z">撤销</button>
-        <button class="btn ghost" onClick=${() => setShowExport(true)}>导出</button>
-        ${canEdit
-          ? html`<button
-              class="btn"
-              disabled=${generating || !editBase}
-              title=${editBase ? `修 v${String(editBase.id).replace(/^v/, '')} 这一版（弹出涂鸦框选）` : '这一页还没有渲染图'}
-              onClick=${openEdit}
-            >
-              ${editing ? `修图中 ${gen?.progress || 0}%` : '修图'}
-            </button>`
-          : null}
-        <button class="btn inv" disabled=${errors.length > 0 || generating} onClick=${generate}>
-          ${generating && !editing ? `生成中 ${gen?.progress || 0}%` : '生成'}
-        </button>
-      </div>
-
-      <div
-        class="stage"
-        ref=${stageRef}
-        onWheel=${(e) => {
-          if (!e.ctrlKey && !e.metaKey) return;
-          e.preventDefault();
-          setZoom((z) => Math.min(3, Math.max(0.5, Number((z - Math.sign(e.deltaY) * 0.1).toFixed(2)))));
-        }}
-        onPointerDown=${(e) => {
-          if (e.target !== e.currentTarget) return;
-          const el = e.currentTarget;
-          const start = { x: e.clientX, y: e.clientY, left: el.scrollLeft, top: el.scrollTop };
-          const move = (ev) => {
-            el.scrollLeft = start.left - (ev.clientX - start.x);
-            el.scrollTop = start.top - (ev.clientY - start.y);
-          };
-          const up = () => {
-            window.removeEventListener('pointermove', move);
-            window.removeEventListener('pointerup', up);
-          };
-          window.addEventListener('pointermove', move);
-          window.addEventListener('pointerup', up);
-        }}
-      >
-        <${Canvas}
-          page=${page}
-          image=${image}
-          fillAlpha=${fillAlpha}
-          showBoxes=${showBoxes}
-          grid=${grid}
-          scale=${scale}
-          selection=${selection}
-          characters=${characters}
-          onSelect=${select}
-          onBegin=${snapshot}
-          onChange=${updateBbox}
-          onCommit=${saveNow}
-        />
-      </div>
-
-      <div class="canvas-ctrl bottom" style=${`bottom:${dockCollapsed ? 46 : 284}px`}>
-        ${TYPES.map(
-          (t) => html`<button class="btn" onClick=${() => addItem(t.key)}>
-            <svg class="plus" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" aria-hidden="true"><path d="M5 1v8M1 5h8" /></svg>
-            ${t.label}
-          </button>`
-        )}
-      </div>
-
-      <div class="canvas-hint" style=${`bottom:${dockCollapsed ? 46 : 284}px`}>
-        <span><span class="k">Ctrl</span>滚轮 缩放</span>
-        <span><span class="k">Shift</span>点击 多选</span>
-        <span><span class="k">Alt</span>点击 穿透</span>
-        <span><span class="k">Ctrl</span><span class="k">Z</span>撤销</span>
-        <span><span class="k">Del</span>删除</span>
-      </div>
-      <div class="canvas-ctrl top">
-        <input type="range" min="0.5" max="3" step="0.05" value=${zoom} title="缩放" style="width:90px" onInput=${(e) => setZoom(Number(e.currentTarget.value))} />
-        <button class="icon-btn" title="适应画布" onClick=${() => setZoom(1)}>
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6">
-            <path d="M1 5V1h4M9 1h4v4M13 9v4H9M5 13H1V9" />
-          </svg>
-        </button>
-        <button class=${cls('icon-btn', !showBoxes && 'on')} title="显示 / 隐藏框" onClick=${() => setShowBoxes((v) => !v)}>${showBoxes ? '▣' : '□'}</button>
-      </div>
-
-      <div class=${cls('dock', dockCollapsed && 'collapsed')}>
-        <div class="dock-head">
-          <div class=${cls('tab', tab === 'prompt' && 'on')} onClick=${() => setTab('prompt')}>
-            提示词${errors.length
-              ? html`<span class="badge">${errors.length}</span>`
-              : warns.length
-                ? html`<span class="badge warn">${warns.length}</span>`
-                : null}
-          </div>
-          <div class=${cls('tab', tab === 'history' && 'on')} onClick=${() => setTab('history')}>
-            历史<span class="badge warn">${versions.length}</span>
-          </div>
-          <div class=${cls('tab', tab === 'changes' && 'on')} onClick=${() => { setTab('changes'); loadChanges(); }}>变更</div>
-          <div class="spacer"></div>
-          <button class="btn sm ghost" onClick=${() => setDockCollapsed((v) => !v)}>${dockCollapsed ? '展开' : '收起'}</button>
-          <div class="spacer"></div>
-          <span class="meta">${version ? `${version.id} · seed ${version.seed}` : '还没有生成过'}</span>
+        <div class="head-group actions">
+          <button class="btn ghost" onClick=${undo} title="Ctrl+Z">撤销</button>
+          <button class="btn ghost" onClick=${openExport}>导出</button>
+          ${canEdit
+            ? html`<button
+                class="btn accent"
+                disabled=${generating || !editBase}
+                title=${editBase ? `修 v${String(editBase.id).replace(/^v/, '')} 这一版（弹出涂鸦框选）` : '这一页还没有渲染图'}
+                onClick=${openEdit}
+              >
+                ${editing ? '修图中…' : '修图'}
+              </button>`
+            : null}
+          <button class="btn inv" disabled=${errors.length > 0 || generating} onClick=${generate}>
+            ${generating && !editing ? (queuedHere ? '排队中' : '生成中…') : '生成'}
+          </button>
         </div>
-        <div class="dock-body">
-          ${tab === 'prompt'
-            ? html`<${PromptPanel} compiled=${compiled} warnings=${warnings} />`
-            : tab === 'history'
-              ? html`<${HistoryPanel} versions=${versions} current=${current} onPick=${pickVersion} />`
-              : html`<${ChangesPanel} changes=${changes} onReload=${loadChanges} onAck=${confirmChanges} />`}
+      </div>
+
+      <div class="stage-wrap">
+        <div
+          class="stage"
+          ref=${stageRef}
+          onWheel=${(e) => {
+            if (!e.ctrlKey && !e.metaKey) return;
+            e.preventDefault();
+            setZoom((z) => Math.min(3, Math.max(0.5, Number((z - Math.sign(e.deltaY) * 0.1).toFixed(2)))));
+          }}
+          onPointerDown=${(e) => {
+            if (e.target !== e.currentTarget) return;
+            const el = e.currentTarget;
+            const start = { x: e.clientX, y: e.clientY, left: el.scrollLeft, top: el.scrollTop };
+            const move = (ev) => {
+              el.scrollLeft = start.left - (ev.clientX - start.x);
+              el.scrollTop = start.top - (ev.clientY - start.y);
+            };
+            const up = () => {
+              window.removeEventListener('pointermove', move);
+              window.removeEventListener('pointerup', up);
+            };
+            window.addEventListener('pointermove', move);
+            window.addEventListener('pointerup', up);
+          }}
+        >
+          <${Canvas}
+            page=${page}
+            image=${image}
+            fillAlpha=${fillAlpha}
+            showBoxes=${showBoxes}
+            grid=${grid}
+            scale=${scale}
+            selection=${selection}
+            characters=${characters}
+            onSelect=${select}
+            onBegin=${snapshot}
+            onChange=${updateBbox}
+            onCommit=${saveNow}
+          />
+        </div>
+
+        <div class="canvas-tools">
+          <button
+            class=${cls('canvas-toggle', !showBoxes && 'off')}
+            title="画布上的格子框、序号和标签要不要显示"
+            onClick=${() => setShowBoxes((v) => !v)}
+          >${showBoxes ? '隐藏布局信息' : '展示布局信息'}</button>
+          <span class="tools-sep"></span>
+          <div class="view-menu" onPointerEnter=${(e) => e.pointerType === 'mouse' && openView()} onPointerLeave=${(e) => e.pointerType === 'mouse' && scheduleCloseView()}>
+            <button type="button" class="view-trigger" onClick=${() => (viewOpen ? setViewOpen(false) : openView())}>视图<span class="caret">▾</span></button>
+            ${viewOpen
+              ? html`<div class="head-pop">
+                  <label class="pop-row">
+                    <span>缩放</span>
+                    <input type="range" min="0.5" max="3" step="0.05" value=${zoom} onInput=${(e) => setZoom(Number(e.currentTarget.value))} />
+                    <span class="mono small">${Math.round(zoom * 100)}%</span>
+                    <button class="btn sm ghost" onClick=${() => setZoom(1)} title="适应画布">适应</button>
+                  </label>
+                  <label class="pop-row">
+                    <span>底色</span>
+                    <input type="range" min="0" max="1" step="0.05" value=${fillAlpha} onInput=${(e) => setFillAlpha(Number(e.currentTarget.value))} />
+                    <span class="mono small">${Math.round(fillAlpha * 100)}%</span>
+                  </label>
+                  <label class="pop-row">
+                    <span>网格</span>
+                    <select class="select" style="width:76px;padding:2px 18px 2px 6px;font-size:11px" value=${grid} onChange=${(e) => setGrid(Number(e.currentTarget.value))}>
+                      ${[1, 2, 4, 8, 16].map((n) => html`<option value=${n}>${n}px</option>`)}
+                    </select>
+                  </label>
+                </div>`
+              : null}
+          </div>
+        </div>
+
+        <div class="canvas-ctrl bottom">
+          ${TYPES.map(
+            (t) => html`<button class="btn" onClick=${() => addItem(t.key)}>
+              <svg class="plus" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" aria-hidden="true"><path d="M5 1v8M1 5h8" /></svg>
+              ${t.label}
+            </button>`
+          )}
+        </div>
+
+        <div class="canvas-hint">
+          <span><span class="k">Ctrl</span>滚轮 缩放</span>
+          <span><span class="k">Shift</span>点击 多选</span>
+          <span><span class="k">Alt</span>点击 穿透</span>
+          <span><span class="k">Ctrl</span><span class="k">Z</span>撤销</span>
+          <span><span class="k">Del</span>删除</span>
         </div>
       </div>
     </section>
@@ -814,20 +910,84 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
           : html`<${PagePanel} page=${page} mutate=${mutate} setSelection=${select} characters=${characters} />`}</div>
     </aside>
 
+    <nav class="mobile-nav" aria-label="编辑器面板">
+      <button class=${cls('mobile-nav-item', !mobilePanel && 'on')} onClick=${() => setMobilePanel('')}>画布</button>
+      <button class=${cls('mobile-nav-item', mobilePanel === 'pages' && 'on')} onClick=${() => openMobilePanel('pages')}>
+        页面<span class="mobile-nav-count">${pages.length}</span>
+      </button>
+      <button class=${cls('mobile-nav-item', mobilePanel === 'inspect' && 'on')} onClick=${() => openMobilePanel('inspect')}>
+        属性${selected ? html`<span class="mobile-nav-dot"></span>` : null}
+      </button>
+      <button class=${cls('mobile-nav-item', mobilePanel === 'workbench' && 'on')} onClick=${() => openMobilePanel('workbench')}>
+        工作台${errors.length ? html`<span class="mobile-nav-count bad">${errors.length}</span>` : null}
+      </button>
+    </nav>
+
     ${showExport
-      ? html`<div class="modal-mask" onClick=${(e) => e.target === e.currentTarget && setShowExport(false)}>
-          <div class="modal">
+      ? html`<div class="modal-mask" onClick=${(e) => e.target === e.currentTarget && !exporting && setShowExport(false)}>
+          <div class="modal export-modal">
             <header>导出</header>
             <div class="body">
-              <div class="hint">每页取当前采用的版本，按页码排序；没有图的页会被跳过。</div>
-              <button class="btn wide" disabled=${exporting === 'long'} onClick=${() => doExport('long')}>
-                ${exporting === 'long' ? '拼接中…' : '单张长图（PNG）'}
-              </button>
-              <button class="btn wide" disabled=${exporting === 'pdf'} onClick=${() => doExport('pdf')}>
-                ${exporting === 'pdf' ? '生成中…' : 'PDF（每页一张）'}
-              </button>
+              <div class="export-range">
+                <div class="field">
+                  <label>起始页</label>
+                  <select
+                    class="select"
+                    value=${exportRange.from}
+                    onChange=${(e) => {
+                      const from = Number(e.currentTarget.value);
+                      setExportRange({ from, to: Math.max(from, exportRange.to) });
+                    }}
+                  >
+                    ${exportSorted.map((p) => html`<option value=${p.index}>${`第 ${p.index} 页${p.title ? ` · ${p.title}` : ''}`}</option>`)}
+                  </select>
+                </div>
+                <div class="field">
+                  <label>结束页</label>
+                  <select
+                    class="select"
+                    value=${exportRange.to}
+                    onChange=${(e) => {
+                      const to = Number(e.currentTarget.value);
+                      setExportRange({ from: Math.min(exportRange.from, to), to });
+                    }}
+                  >
+                    ${exportSorted.map((p) => html`<option value=${p.index}>${`第 ${p.index} 页${p.title ? ` · ${p.title}` : ''}`}</option>`)}
+                  </select>
+                </div>
+              </div>
+
+              <div class="field">
+                <label>导出方式</label>
+                <div class="seg">
+                  <button class=${cls('seg-item', exportKind === 'pdf' && 'on')} onClick=${() => setExportKind('pdf')}>PDF 每页一张</button>
+                  <button class=${cls('seg-item', exportKind === 'long' && 'on')} onClick=${() => setExportKind('long')}>单张长图 PNG</button>
+                  <button class=${cls('seg-item', exportKind === 'zip' && 'on')} onClick=${() => setExportKind('zip')}>ZIP 图片包</button>
+                </div>
+              </div>
+
+              ${exportKind === 'pdf'
+                ? html`<div class="field">
+                    <label>打开密码（可留空）</label>
+                    <input
+                      class="input"
+                      type="password"
+                      autocomplete="new-password"
+                      value=${exportPassword}
+                      placeholder="留空 = 不加密"
+                      onInput=${(e) => setExportPassword(e.currentTarget.value)}
+                    />
+                  </div>`
+                : null}
+
+              <div class="hint">${exportSummary}</div>
             </div>
-            <footer><button class="btn ghost" onClick=${() => setShowExport(false)}>关闭</button></footer>
+            <footer>
+              <button class="btn ghost" disabled=${exporting} onClick=${() => setShowExport(false)}>取消</button>
+              <button class="btn inv" disabled=${exporting || !exportWithImage} onClick=${() => doExport()}>
+                ${exporting ? '导出中…' : '导出'}
+              </button>
+            </footer>
           </div>
         </div>`
       : null}
@@ -835,9 +995,6 @@ export default function EditorPage({ projectId, pageId, config, onOpenSettings }
     <${EditModal}
       open=${editOpen}
       base=${editBase}
-      recommended=${editRecommend}
-      busy=${editing}
-      progress=${gen?.progress || 0}
       onClose=${() => setEditOpen(false)}
       onStart=${startEdit}
     />

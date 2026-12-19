@@ -124,6 +124,7 @@ export async function listPages(dir, slug) {
       id: page.id,
       index: page.index,
       title: page.title,
+      chapter: page.chapter || '', audio: page.audio || '',
       rev: page.rev,
       panels: page.items.filter((it) => it.type === 'panel').length,
       bubbles: page.items.filter((it) => it.type === 'bubble').length,
@@ -165,7 +166,7 @@ async function nextPageId(dir, slug) {
  * 新建一页。默认给「一个占满整页的框」当起手，不是版式预设——
  * 怎么排由用户/AI 自己拖。
  */
-export async function createPage(dir, slug, { title = '', size, items } = {}) {
+export async function createPage(dir, slug, { title = '', size, items, chapter = '' } = {}) {
   const project = await getProject(dir, slug);
   if (!project) throw new Error(`项目不存在：${slug}`);
   const pages = await listPages(dir, slug);
@@ -183,6 +184,7 @@ export async function createPage(dir, slug, { title = '', size, items } = {}) {
       id,
       index: pages.length + 1,
       title,
+      chapter,
       size: pageSize,
       items: initialItems,
       ...(defaults.style ? { style: defaults.style } : {}),
@@ -191,6 +193,12 @@ export async function createPage(dir, slug, { title = '', size, items } = {}) {
   );
   const saved = await writePageFile(dir, slug, page, { actor: 'cli', op: 'create' });
   project.pages = [...pages.map((p) => p.id), id];
+  if (chapter) {
+    project.chapters = Array.isArray(project.chapters) ? project.chapters : [];
+    let ch = project.chapters.find((c) => c.id === chapter);
+    if (!ch) { ch = { id: chapter, title: chapter, pages: [] }; project.chapters.push(ch); }
+    ch.pages = [...(ch.pages || []), id];
+  }
   await saveProject(dir, project);
   return saved;
 }

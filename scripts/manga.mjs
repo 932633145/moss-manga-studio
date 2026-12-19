@@ -8,11 +8,12 @@
 
 import { spawn } from 'node:child_process';
 import { readFile, writeFile, rm } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  ROOT,
   resolveConfigDir,
   resolveArchiveDir,
   ensureConfig,
@@ -43,15 +44,24 @@ import { listWorkflows, readWorkflow, saveWorkflow, checkWorkflow } from './lib/
 import { ComfyClient } from './lib/comfy.mjs';
 import { prepareRender, renderPage } from './lib/render.mjs';
 import { prepareEdit, fillEdit, editPage } from './lib/edit.mjs';
+import { createReporter } from './lib/reporter.mjs';
+import { checkUpdate, describeUpdate } from './lib/update.mjs';
 import { compilePage } from '../core/compile.mjs';
 import { diffPage, describeOp } from './lib/diff.mjs';
 import { createItem } from '../core/manga-doc.mjs';
-import { normalizeCharacters } from '../core/characters.mjs';
+import { normalizeCharacters, normalizeVariants, variantsOf, cleanCharacterId } from '../core/characters.mjs';
 import { pageOutline, projectOutline, warningsText, table, diffText } from './lib/format.mjs';
 
 const HERE = import.meta.dirname;
 const SERVER = resolve(HERE, '..', 'server.mjs');
-const VERSION = '2.0.0';
+// 版本号只在 package.json 里写一次：更新检查就是拿它跟远端的 package.json 比
+const VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(join(HERE, '..', 'package.json'), 'utf8')).version || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+})();
 
 // ---------------------------------------------------------------- 参数解析
 
@@ -141,6 +151,7 @@ async function cmdDoctor() {
     edit: { name: '', ok: false, params: [], missing: [] },
     ckpt: '',
     projects: 0,
+    update: null,
     problems: [],
   };
 
@@ -228,6 +239,18 @@ async function cmdDoctor() {
   if (!archiveExists) result.problems.push(`存档还没建立：${DIR}（运行 manga init 会自动建）`);
   result.configured = result.comfy.reachable && Boolean(result.workflow.name) && result.workflow.ok && result.problems.length === 0;
 
+  // 看一眼有没有新版本：拉远端 package.json 跟本地版本号比。
+  // 连不上只是跳过，不算问题、不改退出码；更新本身交给人和 agent（AGENTS.md「8. 更新」）。
+  const update = await checkUpdate({
+    root: ROOT,
+    current: VERSION,
+    url: config.update?.url,
+    skip: Boolean(flags['no-update']),
+    fresh: Boolean(flags.fresh),
+    timeoutMs: config.update?.timeoutMs,
+  });
+  result.update = update;
+
   out(
     result,
     [
@@ -238,6 +261,7 @@ async function cmdDoctor() {
       `修图：${config.edit?.name ? `${result.edit.name} ${result.edit.ok ? '✓' : '✗ 缺占位符'}` : '（未配置，网页不显示修图按钮）'}`,
       `检查点：${result.ckpt || '（不需要）'}`,
       `项目：${projects.length} 个`,
+      ...describeUpdate(update, { version: VERSION }),
       result.configured ? '状态：已配置，可以直接开始画' : `状况：${result.problems.length} 个问题`,
       ...result.problems.map((p) => `  - ${p}`),
     ].join('\n')
@@ -409,27 +433,89 @@ async function cmdCharacter() {
   project.characters = normalizeCharacters(project.characters);
 
   if (action === 'list') {
-    const rows = project.characters.map((char) => [char.id, char.name, char.look]);
+    const rows = [];
+    for (const char of project.characters) {
+      rows.push([char.id, char.name, char.note || '', char.look]);
+      for (const variant of variantsOf(char)) {
+        rows.push([`  └ ${variant.id}`, variant.name, variant.note || '', variant.look]);
+      }
+    }
     return out(
       { ok: true, characters: project.characters },
-      rows.length ? table(rows, ['id', '名字', '外貌（英文）']) : '这个项目还没有角色，用 `manga character add --id reina --name Reina --look "..."` 加一个',
+      rows.length
+        ? table(rows, ['id', '名字', '备注', '外貌（英文）'])
+        : '这个项目还没有角色，用 `manga character add --id reina --name Reina --look "..."` 加一个',
     );
   }
 
-  const id = normalizeCharacters([{ id: flags.id }])[0]?.id || '';
+  const id = cleanCharacterId(flags.id);
+
+  // 变种：manga character variant set|remove|list --id <角色> --variant <变种>
+  if (action === 'variant') {
+    const sub = positional[2] || 'list';
+    const char = project.characters.find((item) => item.id === id);
+    if (!char) fail(`没有这个角色：${id || '（缺 --id）'}，先用 \`manga character list\` 看有哪些`);
+    const variantId = cleanCharacterId(flags.variant);
+
+    if (sub === 'list') {
+      const rows = variantsOf(char).map((variant) => [variant.id, variant.name, variant.note || '', variant.look]);
+      return out(
+        { ok: true, variants: variantsOf(char) },
+        rows.length
+          ? table(rows, ['变种 id', '名字（进提示词）', '备注', '差分外貌（英文）'])
+          : `「${char.name}」还没有变种，用 \`manga character variant set --id ${id} --variant 15_nude --look "..."\` 加一个`,
+      );
+    }
+    if (!variantId) fail('需要 --variant（ASCII，例如 15_nude）');
+
+    if (sub === 'set') {
+      const look = String(flags.look || '').trim();
+      if (!look) fail('需要 --look：这个变种的差分外貌（英文），会拼在基础外貌后面');
+      const previous = variantsOf(char).find((variant) => variant.id === variantId) || null;
+      // 没给 --name / --note 就沿用这个变种原来的，别因为改个外貌把名字和备注打没
+      const name = String(flags.name || previous?.name || variantId).trim();
+      const note = String(flags.note !== undefined ? flags.note : previous?.note || '').trim();
+      const list = variantsOf(char).filter((variant) => variant.id !== variantId);
+      list.push({ id: variantId, name, look, ...(note ? { note } : {}) });
+      char.variants = normalizeVariants(list);
+      await saveProject(DIR, project);
+      return out(
+        { ok: true, character: char.id, variant: { id: variantId, name, look, ...(note ? { note } : {}) } },
+        `已${previous ? '更新' : '添加'}变种 ${name}（${char.id} / ${variantId}）`,
+      );
+    }
+
+    if (sub === 'remove') {
+      const before = variantsOf(char).length;
+      char.variants = variantsOf(char).filter((variant) => variant.id !== variantId);
+      if (variantsOf(char).length === before) fail(`「${char.name}」没有这个变种：${variantId}`);
+      if (!char.variants.length) delete char.variants;
+      await saveProject(DIR, project);
+      return out({ ok: true }, `已删除变种 ${variantId}（${char.id}）`);
+    }
+
+    fail('用法：manga character variant list|set|remove --id <角色> [--variant <变种> --name "NUDE 15" --look "…"]');
+  }
 
   if (action === 'add' || action === 'set') {
     if (!id) fail('需要 --id，只允许 ASCII（例如 reina）');
-    const name = String(flags.name || id).trim();
+    const existing = project.characters.find((char) => char.id === id);
+    // 只想改外貌时别把名字打回 id：没给 --name 就沿用原来的
+    const name = String(flags.name || existing?.name || id).trim();
     const look = String(flags.look || '').trim();
+    const note = String(flags.note || '').trim();
     if (!look) fail('需要 --look：英文外貌描述（发型、五官、服装、体型），不要写汉字名');
 
-    const existing = project.characters.find((char) => char.id === id);
     if (existing) {
       existing.name = name;
       existing.look = look;
+      // 同理：没传 --note 就别动备注，传了空串才清掉
+      if (flags.note !== undefined) {
+        if (note) existing.note = note;
+        else delete existing.note;
+      }
     } else {
-      project.characters.push({ id, name, look });
+      project.characters.push({ id, name, look, ...(note ? { note } : {}) });
     }
     await saveProject(DIR, project);
     // 名字里的编号是 summary 自动解析角色表的依据，写错不拦，只提醒
@@ -437,9 +523,32 @@ async function cmdCharacter() {
       ? ''
       : `\n提示：名字建议写成「CHARACTER ONE - ${name}」，summary 会自动带上这个编号`;
     return out(
-      { ok: true, character: { id, name, look } },
+      { ok: true, character: { id, name, look, ...(note ? { note } : {}) } },
       `已${existing ? '更新' : '添加'}角色 ${name}（${id}）${named}`,
     );
+  }
+
+  // 三视图设定图：manga character sheet --id <角色> --file <图片路径>
+  // 把图片复制进项目 images/，路径记到角色的 sheet 字段；生图时作为图生图参考
+  if (action === 'sheet') {
+    const char = project.characters.find((item) => item.id === id);
+    if (!char) fail(`没有这个角色：${id || '（缺 --id）'}`);
+    if (!flags.file) {
+      return out({ ok: true, character: char.id, sheet: char.sheet || '', refs: char.refs || [] },
+        char.sheet ? `${char.name} 三视图：${char.sheet}` : `${char.name} 还没有三视图，用 --file 指定图片`);
+    }
+    const { readFileSync, writeFileSync, mkdirSync } = await import('node:fs');
+    const { createHash } = await import('node:crypto');
+    const { extname, join } = await import('node:path');
+    const bytes = readFileSync(String(flags.file));
+    const sha = createHash('sha256').update(bytes).digest('hex');
+    const ext = extname(String(flags.file)).toLowerCase() || '.png';
+    const dir = join(DIR, 'projects', project.slug, 'images');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, sha + ext), bytes);
+    char.sheet = `/media/${project.slug}/${sha}${ext}`;
+    await saveProject(DIR, project);
+    return out({ ok: true, character: char.id, sheet: char.sheet }, `已设置 ${char.name} 三视图：${char.sheet}`);
   }
 
   if (action === 'remove') {
@@ -450,7 +559,28 @@ async function cmdCharacter() {
     return out({ ok: true }, `已删除角色 ${id}`);
   }
 
-  fail('用法：manga character list|add|set|remove [--id ID --name 名字 --look "英文外貌"]');
+  fail('用法：manga character list|add|set|remove|variant [--id ID --name 名字 --look "英文外貌"] [--variant 变种]');
+}
+
+async function cmdChapter() {
+  const project = await needProject();
+  const action = positional[1] || 'list';
+  project.chapters = Array.isArray(project.chapters) ? project.chapters : [];
+  if (action === 'list') {
+    const rows = project.chapters.map((c) => [c.id, c.title, (c.pages || []).length, (c.pages || []).join(' ')]);
+    return out({ ok: true, chapters: project.chapters },
+      rows.length ? table(rows, ['id', '章节', '页数', '页']) : '还没有章节，用 `manga chapter new --id ch01 --title "第1章 …"` 建一个');
+  }
+  if (action === 'new' || action === 'add') {
+    const id = String(flags.id || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '');
+    if (!id) fail('需要 --id（例如 ch01）');
+    if (project.chapters.some((c) => c.id === id)) fail(`章节已存在：${id}`);
+    const chapter = { id, title: String(flags.title || id), pages: [] };
+    project.chapters.push(chapter);
+    await saveProject(DIR, project);
+    return out({ ok: true, chapter }, `已新建章节 ${chapter.title}（${id}）`);
+  }
+  fail('用法：manga chapter list|new --id ch01 --title "第1章 …"');
 }
 
 async function cmdPage() {
@@ -460,6 +590,7 @@ async function cmdPage() {
   if (action === 'new') {
     const created = await createPage(DIR, project.slug, {
       title: String(flags.title || ''),
+      chapter: String(flags.chapter || ''),
       items: flags.blank ? [] : undefined,
     });
     return out({ ok: true, page: created.page }, `已新建第 ${created.page.index} 页（${created.page.id}），${created.page.items.length} 项`);
@@ -508,9 +639,19 @@ async function cmdPage() {
     const ref = String(flags.ref || '').trim().toLowerCase();
     if (!ref) fail('需要 --ref（项目角色表里的 id），先用 `manga character list` 看有哪些');
     const chars = Array.isArray(project.characters) ? project.characters : [];
-    if (!chars.some((char) => char.id === ref)) {
+    const owner = chars.find((char) => char.id === ref);
+    if (!owner) {
       fail(`项目里没有这个角色：${ref}（现有：${chars.map((c) => c.id).join(', ') || '无'}）`);
     }
+
+    // 变种：给了就校验，没给就取第一个（顺序即默认值）
+    const wanted = String(flags.variant || '').trim().toLowerCase();
+    const variants = variantsOf(owner);
+    const fallback = wanted ? '' : variants[0]?.id || '';
+    if (wanted && !variants.some((variant) => variant.id === wanted)) {
+      fail(`「${owner.name}」没有这个变种：${wanted}（现有：${variants.map((v) => v.id).join(', ') || '无'}）`);
+    }
+    const variant = wanted || fallback;
 
     let bbox = null;
     const raw = String(flags.bbox || '').trim();
@@ -523,6 +664,7 @@ async function cmdPage() {
     const existing = page.items.filter((it) => it.type === 'character').length;
     const item = createItem('character', {
       ref,
+      variant,
       bbox:
         bbox ||
         [40 + (existing % 4) * 36, 900 + (existing % 3) * 28, 300 + (existing % 4) * 36, 1240 + (existing % 3) * 28],
@@ -534,9 +676,10 @@ async function cmdPage() {
     const hint = flags.desc
       ? ''
       : '\n还没有 desc：这一格不会出图，补上「CHARACTER ONE - 名字, inside PANEL ONE only, 姿势」才会进提示词';
+    const picked = variant && !wanted ? `，默认用了第一个变种 ${variant}` : '';
     return out(
       { ok: true, item, page: saved.page, rev: saved.rev },
-      `已把「${ref}」加到第 ${page.index} 页（${item.id}，rev ${saved.rev}），拖到想要的位置即可${hint}`,
+      `已把「${ref}」加到第 ${page.index} 页（${item.id}，rev ${saved.rev}）${picked}，拖到想要的位置即可${hint}`,
     );
   }
 
@@ -625,6 +768,9 @@ async function cmdRender() {
   }
 
   const started = Date.now();
+  // 预览服务器开着的话，播报一声：网页那边立刻能看到「生成中…」，而不是等出图落地
+  const reporter = await createReporter({ dir: DIR });
+  await reporter.start({ project: project.slug, page: page.id, index: page.index, title: page.title || '', kind: 'render' });
   try {
     const result = await renderPage({
       dir: DIR,
@@ -636,9 +782,15 @@ async function cmdRender() {
       opts: flags,
       onProgress: (p) => {
         if (!JSON_MODE && p?.max) process.stderr.write(`\r生成中 ${Math.round((p.value / p.max) * 100)}%   `);
+        reporter.tick(p?.max ? Math.round((p.value / p.max) * 100) : undefined);
       },
     });
     if (!JSON_MODE) process.stderr.write('\r');
+    await reporter.done({
+      versionId: result.version?.id,
+      image: result.image,
+      ...(Number.isFinite(result.seed) ? { seed: result.seed } : {}),
+    });
     const human = [
       `第 ${page.index} 页已生成（${Date.now() - started}ms）`,
       `图片：${result.image}`,
@@ -647,6 +799,7 @@ async function cmdRender() {
     ].join('\n');
     out({ ok: true, ...result }, human);
   } catch (err) {
+    await reporter.fail(err);
     return fail(err.message, 'render');
   }
 }
@@ -689,6 +842,16 @@ async function cmdEdit() {
   }
 
   const started = Date.now();
+  // 修图同样播报：网页浮窗里能看到「修图中…」，完成后结果直接落进列表
+  const reporter = await createReporter({ dir: DIR });
+  await reporter.start({
+    project: project.slug,
+    page: page.id,
+    index: page.index,
+    title: page.title || '',
+    kind: 'edit',
+    prompt: String(flags.prompt || '').slice(0, 200),
+  });
   try {
     const result = await editPage({
       dir: DIR,
@@ -700,9 +863,11 @@ async function cmdEdit() {
       opts,
       onProgress: (p) => {
         if (!JSON_MODE && p?.max) process.stderr.write(`\r修图中 ${Math.round((p.value / p.max) * 100)}%   `);
+        reporter.tick(p?.max ? Math.round((p.value / p.max) * 100) : undefined);
       },
     });
     if (!JSON_MODE) process.stderr.write('\r');
+    await reporter.done({ versionId: result.version?.id, image: result.image });
     const human = [
       `第 ${page.index} 页已修好（${Date.now() - started}ms，基于 ${result.base}）`,
       `图片：${result.image}`,
@@ -711,6 +876,7 @@ async function cmdEdit() {
     ].join('\n');
     out({ ok: true, ...result }, human);
   } catch (err) {
+    await reporter.fail(err);
     return fail(err.message, err.code || 'edit');
   }
 }
@@ -828,7 +994,8 @@ function cmdHelp() {
   process.stdout.write(`moss-manga CLI v${VERSION}
 
   配置
-    manga doctor                          检查配置、ComfyUI、工作流
+    manga doctor                          检查配置、ComfyUI、工作流、有没有新版本
+                                          （--fresh 强制重查，--no-update 不联网）
     manga init [--comfy URL] [--ckpt NAME] [--workflow FILE] [--archive DIR]
     manga config get [键] | config set 键=值 ...
     manga workflow path                   打印工作流该放哪（配置根）
@@ -843,6 +1010,9 @@ function cmdHelp() {
     manga character add --id shion --name "CHARACTER ONE - SHION" --look "18, long straight black hair, ..."
     manga character set --id shion --look "..."  改某个角色
     manga character remove --id shion
+    manga character variant set --id shion --variant 15_nude --name "NUDE 15" --look "15 years old, completely naked"
+    manga character variant remove --id shion --variant 15_nude
+    manga character sheet --id shion --file sheet.png   设置角色三视图设定图（图生图参考）
     manga page new [--title 标题] [--blank]     默认给一个整页框，排版自己定
     manga page list
     manga page show --page N [--summary]
@@ -872,6 +1042,7 @@ const COMMANDS = {
   project: cmdProject,
   character: cmdCharacter,
   page: cmdPage,
+  chapter: cmdChapter,
   compile: cmdCompile,
   render: cmdRender,
   edit: cmdEdit,

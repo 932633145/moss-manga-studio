@@ -68,19 +68,24 @@ function ItemBox({ item, page, index, selected, primary, fillAlpha, characters }
   const isNative = item.type === 'native';
   const character =
     item.type === 'character' ? (characters || []).find((c) => c.id === item.ref) : null;
+  const variant =
+    character && item.variant
+      ? (character.variants || []).find((v) => v.id === item.variant)
+      : null;
   const color = typeColor(item.type, fillAlpha);
 
   const label =
     item.type === 'character'
-      ? `角色 · ${character?.name || item.ref || '未选'}`
-      : canvasLabel(item, index);
+      ? `角色 · ${character?.name || item.ref || '未选'}${variant ? ` · ${variant.name}` : ''}`
+      : canvasLabel(item, index, { page, characters });
 
   const fs = Math.max(17, Math.min(w / 13, h / 4.5, 30));
   // 画布优先显示中文备注：英文提示词是给模型看的，不是给人看的
+  const look = [character?.look, variant?.look].filter(Boolean).join(', ');
   const body =
     item.note ||
     (item.type === 'character'
-      ? item.desc || character?.look || ''
+      ? item.desc || look || ''
       : isBubble
         ? item.text || item.desc
         : isNative
@@ -341,20 +346,22 @@ export default function Canvas({ page, image, showBoxes = true, grid = 4, scale,
         )}
 
         ${showBoxes && selectedItem && selIds.length === 1
-          ? handles(selectedItem.bbox).map(
-              ([mode, x, y]) =>
-                html`<rect
+          ? handles(selectedItem.bbox).map(([mode, x, y]) => {
+              // 触屏上 12px 的手柄根本点不中：按缩放反推，屏幕上至少约 18px
+              const coarse = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches;
+              const hs = coarse ? Math.max(18, Math.min(42, 18 / (scale || 1))) : 12;
+              return html`<rect
                   class=${`handle ${mode}`}
-                  x=${x - 6}
-                  y=${y - 6}
-                  width="12"
-                  height="12"
+                  x=${x - hs / 2}
+                  y=${y - hs / 2}
+                  width=${hs}
+                  height=${hs}
                   onPointerDown=${(e) => {
                     e.stopPropagation();
                     startDrag(e, [selectedItem.id], mode, selectedItem.id);
                   }}
-                />`
-            )
+                />`;
+            })
           : null}
       </svg>
     </div>
