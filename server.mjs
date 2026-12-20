@@ -321,6 +321,149 @@ async function revisionStamp(slug) {
   return createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 12);
 }
 
+
+// ---------------------------------------------------------------- 协作平台
+// 多个 Muse 账号分工画漫画：主编在本机维护角色表/验收合并，外部账号领任务、
+// 按规范包作画、逐页提交图片。接口用 Bearer token 鉴权（collab-token.txt），
+// 前端代理对 /api/collab/ 放行 Basic 认证、只认这个 token。
+const COLLAB_DIR = join(ARCHIVE, 'collab');
+const COLLAB_PROJECT = 'proj-ubm1kw';
+const collabToken = () => {
+  try { return readFileSync(join(import.meta.dirname, '..', 'collab-token.txt'), 'utf8').trim(); } catch { return ''; }
+};
+const collabAuthed = (req) => {
+  const token = collabToken();
+  return !!token && (req.headers.authorization || '') === `Bearer ${token}`;
+};
+async function collabTasks() {
+  await mkdir(COLLAB_DIR, { recursive: true });
+  const file = join(COLLAB_DIR, 'tasks.json');
+  try { return JSON.parse(await readFile(file, 'utf8')); } catch {
+    const seed = [
+      { id: 'ch762', chapter: 762, title: '敌谋', status: 'open', worker: '', pages: [], summary: '' },
+      { id: 'ch763', chapter: 763, title: '暗手', status: 'open', worker: '', pages: [], summary: '' },
+      { id: 'ch764', chapter: 764, title: '边界之战（一）', status: 'open', worker: '', pages: [], summary: '' },
+    ];
+    await writeFile(file, JSON.stringify(seed, null, 2));
+    return seed;
+  }
+}
+const saveCollabTasks = (tasks) => writeFile(join(COLLAB_DIR, 'tasks.json'), JSON.stringify(tasks, null, 2));
+
+async function collabSpec() {
+  const project = JSON.parse(await readFile(join(ARCHIVE, 'projects', COLLAB_PROJECT, 'project.json'), 'utf8'));
+  return {
+    project: '凡人修仙传漫画（按原著连载）',
+    rules: [
+      '先查原著本章原文再拆页：还原原著、不删减、不压缩、不改顺序，剧情细节一个不能丢，页数由剧情决定（通常30-48页）。',
+      '画风排版：国漫条漫——白底、大小不一的矩形分格错落排布、细黑边框、白色间隔、线条干净色彩明亮、半写实国漫人物。参考图 GET /api/collab/refs/style（带token）。',
+      '一页一张图，竖版 768x1280。',
+      '人物一致性：严格按 characters 里的外貌服饰描述画；有三视图的角色先下载 sheetRef 参考图，作画时把出场角色三视图作为参考图传入。韩立形象参考 GET /api/collab/refs/hanli。',
+      '新角色：先上网搜有没有现成的动画/漫画/官方形象，有就用；没有再按小说描述创作。把新角色的详细外貌描述写进提交的 note 里，主编会补进角色表。不要自己改已有角色形象。',
+      '每页只放一句对白气泡；气泡贴着说话人、尾巴指向说话人嘴巴、说话人张嘴、其他人闭嘴；内心独白用云朵气泡指向思考者。没有对白的页不放气泡，dialogue 传空字符串。',
+      '配音由主编统一做（固定音色见 characters.voice），你不用交音频，但 dialogue 必须与气泡文字一字不差，speaker 写说话人名字。',
+      '画完整章再 complete，不要只交一半；提交前逐页自查：脸有没有变、气泡是不是对的人、文字有没有乱码、剧情有没有漏。',
+    ],
+    refs: { style: '/api/collab/refs/style', hanli: '/api/collab/refs/hanli' },
+    characters: (project.characters || []).map((c) => ({
+      id: c.id, name: c.name, look: c.look || '', note: c.note || '',
+      voice: c.voice || (project.voices || {})[c.name] || '',
+      sheetRef: c.sheet ? `/api/collab/refs/char-${c.id}` : '',
+    })),
+    workflow: [
+      'GET /api/collab/tasks 看任务（status=open 可领）',
+      'POST /api/collab/tasks/<id>/claim {"worker":"你的名字"} 领任务，一章只归一个人',
+      'GET /api/collab/spec 拿规范包和角色表；按 refs 下载参考图',
+      '查原著原文、拆页、逐页作画',
+      '每画完一页 POST /api/collab/tasks/<id>/pages {"page":1,"title":"页标题","speaker":"韩立","dialogue":"气泡原话","image":"data:image/webp;base64,..."}',
+      '全部交完 POST /api/collab/tasks/<id>/complete {"worker":"你的名字","totalPages":页数,"summary":"本章剧情一句话"}',
+      '所有请求带请求头 Authorization: Bearer <token>',
+    ],
+  };
+}
+
+async function collabRoute(req, res, url, path) {
+  if (path === '/api/collab/tasks' && req.method === 'GET') {
+    if (!collabAuthed(req)) return fail(res, 401, '需要 Bearer token');
+    return json(res, 200, { tasks: await collabTasks() });
+  }
+  if (path === '/api/collab/spec' && req.method === 'GET') {
+    if (!collabAuthed(req)) return fail(res, 401, '需要 Bearer token');
+    return json(res, 200, await collabSpec());
+  }
+  const refHit = path.match(/^\/api\/collab\/refs\/(.+)$/);
+  if (refHit && req.method === 'GET') {
+    if (!collabAuthed(req)) return fail(res, 401, '需要 Bearer token');
+    const name = safe(refHit[1]);
+    const studio = join(import.meta.dirname, '..');
+    if (name === 'style') return sendFile(res, join(studio, 'guoman-layout-ref.jpg'));
+    if (name === 'hanli') return sendFile(res, join(studio, 'hanli-anime-ref.jpg'));
+    if (name.startsWith('char-')) {
+      const project = JSON.parse(await readFile(join(ARCHIVE, 'projects', COLLAB_PROJECT, 'project.json'), 'utf8'));
+      const c = (project.characters || []).find((x) => x.id === name.slice(5));
+      if (c?.sheet) return sendFile(res, join(ARCHIVE, 'projects', COLLAB_PROJECT, 'images', safe(c.sheet.split('/').pop())));
+    }
+    return fail(res, 404, '参考图不存在');
+  }
+  const taskHit = path.match(/^\/api\/collab\/tasks\/([a-z0-9-]+)\/(claim|pages|complete)$/);
+  if (taskHit && req.method === 'POST') {
+    if (!collabAuthed(req)) return fail(res, 401, '需要 Bearer token');
+    const tasks = await collabTasks();
+    const task = tasks.find((t) => t.id === taskHit[1]);
+    if (!task) return fail(res, 404, '任务不存在');
+    const data = await body(req, 16 * 1024 * 1024);
+    if (taskHit[2] === 'claim') {
+      if (task.status === 'claimed' && task.worker !== data.worker) return fail(res, 409, `已被 ${task.worker} 领取`);
+      if (task.status === 'submitted' || task.status === 'done') return fail(res, 409, '任务已提交');
+      task.status = 'claimed'; task.worker = String(data.worker || 'worker'); task.claimedAt = new Date().toISOString();
+      await saveCollabTasks(tasks);
+      return json(res, 200, { ok: true, task });
+    }
+    if (taskHit[2] === 'pages') {
+      const page = Number(data.page);
+      if (!Number.isInteger(page) || page < 1 || page > 200) return fail(res, 400, 'page 必须是 1-200 的整数');
+      const img = decodeDataUrl(data.image) || (() => {
+        const buf = Buffer.from(String(data.image || ''), 'base64');
+        return buf.length ? { buffer: buf, ext: 'webp' } : null;
+      })();
+      if (!img) return fail(res, 400, 'image 需要 data:image/...;base64,... 格式');
+      const dir = join(COLLAB_DIR, task.id);
+      await mkdir(dir, { recursive: true });
+      const file = `p${String(page).padStart(2, '0')}.${img.ext}`;
+      await writeFile(join(dir, file), img.buffer);
+      const entry = { page, title: String(data.title || ''), speaker: String(data.speaker || ''), dialogue: String(data.dialogue || ''), note: String(data.note || ''), file, at: new Date().toISOString() };
+      task.pages = [...task.pages.filter((p) => p.page !== page), entry].sort((a, b) => a.page - b.page);
+      if (task.status === 'open') task.status = 'claimed';
+      await saveCollabTasks(tasks);
+      return json(res, 200, { ok: true, received: task.pages.length, page });
+    }
+    if (taskHit[2] === 'complete') {
+      task.status = 'submitted'; task.summary = String(data.summary || '');
+      task.totalPages = Number(data.totalPages) || task.pages.length;
+      task.submittedAt = new Date().toISOString();
+      await saveCollabTasks(tasks);
+      return json(res, 200, { ok: true, task: { id: task.id, status: task.status, received: task.pages.length, totalPages: task.totalPages } });
+    }
+  }
+  // Grace 看的任务看板（走漫画站 Basic 登录，不带 token）
+  if (path === '/collab' && req.method === 'GET') {
+    const tasks = await collabTasks();
+    const esc = (s) => String(s || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const cards = tasks.map((t) => `<section><h2>第${t.chapter}章《${esc(t.title)}》 <small>${esc(t.status)}${t.worker ? ' · ' + esc(t.worker) : ''} · 已交 ${t.pages.length} 页</small></h2>
+      ${t.summary ? `<p>${esc(t.summary)}</p>` : ''}
+      <div class="grid">${t.pages.map((p) => `<figure><img loading="lazy" src="collab/img/${t.id}/${p.file}"><figcaption>p${p.page} ${esc(p.title)}<br>${esc(p.speaker)}：${esc(p.dialogue)}</figcaption></figure>`).join('')}</div></section>`).join('');
+    const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+      <title>协作任务看板</title><style>body{font-family:system-ui;background:#111;color:#eee;margin:16px}small{color:#999;font-weight:normal}
+      .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}figure{margin:0}img{width:100%;display:block}
+      figcaption{font-size:12px;color:#aaa;padding:4px 0}</style><h1>协作任务看板</h1>${cards}`;
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    return res.end(html);
+  }
+  const imgHit = path.match(/^\/collab\/img\/([a-z0-9-]+)\/([a-zA-Z0-9._-]+)$/);
+  if (imgHit && req.method === 'GET') return sendFile(res, join(COLLAB_DIR, imgHit[1], safe(imgHit[2])));
+  return null;
+}
+
 // ---------------------------------------------------------------- 路由
 
 async function route(req, res, url) {
@@ -328,6 +471,11 @@ async function route(req, res, url) {
   const method = req.method;
 
   if (path === '/api/health') return json(res, 200, { ok: true, archive: ARCHIVE, version: VERSION });
+
+  if (path.startsWith('/api/collab/') || path === '/collab' || path.startsWith('/collab/')) {
+    const handled = await collabRoute(req, res, url, path);
+    if (handled !== null) return handled;
+  }
 
   if (path === '/api/config') {
     if (method === 'GET') return json(res, 200, await readConfig(CONFIG_DIR));
