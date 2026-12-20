@@ -601,6 +601,7 @@ async function collabRoute(req, res, url, path) {
         </div>
         <div class="bar"><div class="fill" style="width:${pct}%;background:${color}"></div></div>
         ${t.summary ? `<p class="summary">${esc(t.summary)}</p>` : ''}${t.feedback ? `<p class="summary" style="color:#f5b84c">主编反馈：${esc(t.feedback)}</p>` : ''}
+        ${(t.messages || []).length ? `<div class="chat"><div class="chat-title">主编与画手交流记录</div>${t.messages.map((m) => `<div class="msg ${m.from === '主编' ? 'editor' : 'worker'}"><div class="msg-head">${esc(m.from)}<span>${esc(String(m.at || '').replace('T', ' ').slice(5, 16))}</span></div><div class="msg-body">${esc(m.text)}</div></div>`).join('')}</div>` : ''}
         ${t.pages.length ? `<div class="grid">${t.pages.map((p) => `<figure onclick="zoom(this)">
             <img loading="lazy" src="collab/img/${t.id}/${p.file}" alt="">
             <figcaption><span class="pno">p${p.page}</span> ${esc(p.title)}${p.dialogue ? `<br><span class="line">${esc(p.speaker)}：${esc(p.dialogue)}</span>` : ''}</figcaption>
@@ -637,6 +638,13 @@ async function collabRoute(req, res, url, path) {
         .bar{height:8px;background:#232836;border-radius:999px;overflow:hidden}
         .fill{height:100%;border-radius:999px;transition:width .5s}
         .summary{color:#c6cbda;font-size:14px;line-height:1.7;margin-top:14px}
+        .chat{margin-top:16px;background:#10131b;border:1px solid #232836;border-radius:14px;padding:14px}
+        .chat-title{color:#8b93a7;font-size:12px;letter-spacing:.2em;margin-bottom:10px}
+        .msg{max-width:88%;padding:9px 12px;border-radius:14px;margin:8px 0;font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-word}
+        .msg.editor{background:rgba(76,201,240,.14);margin-right:auto;border-bottom-left-radius:4px}
+        .msg.worker{background:rgba(81,216,138,.14);margin-left:auto;border-bottom-right-radius:4px}
+        .msg-head{font-size:12px;color:#8b93a7;margin-bottom:3px}
+        .msg-head span{margin-left:8px;opacity:.7}
         .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:14px;margin-top:18px}
         figure{background:#0d0f14;border:1px solid #232836;border-radius:14px;overflow:hidden;cursor:zoom-in}
         figure img{width:100%;aspect-ratio:3/5;object-fit:cover;display:block}
