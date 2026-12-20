@@ -1905,3 +1905,5 @@ body { background: var(--bg); }
 .reader-toc-item span{opacity:.6;font-size:13px}
 .reader-placeholder{width:100%;background:#1c1c1c}
 .reader-page img{object-fit:contain;background:#1c1c1c}
+
+.cast-sheet-img{width:100%;max-height:320px;object-fit:contain;background:#fff;border:1px solid var(--line,#ddd);border-radius:10px}

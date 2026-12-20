@@ -98,6 +98,8 @@ export function normalizeCharacters(list) {
     // refs 是额外参考图路径数组；normalize 时保留，别被清洗掉
     const sheet = String(raw?.sheet || '').trim();
     if (sheet) entry.sheet = sheet;
+    const voice = String(raw?.voice || '').trim();
+    if (voice) entry.voice = voice;
     if (Array.isArray(raw?.refs)) {
       const refs = raw.refs.map((r) => String(r || '').trim()).filter(Boolean);
       if (refs.length) entry.refs = refs;

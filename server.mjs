@@ -361,7 +361,9 @@ async function collabSpec() {
       '一页一张图，竖版 768x1280。',
       '人物一致性：严格按 characters 里的外貌服饰描述画；有三视图的角色先下载 sheetRef 参考图，作画时把出场角色三视图作为参考图传入。韩立形象参考 GET /api/collab/refs/hanli。',
       '新角色：先上网搜有没有现成的动画/漫画/官方形象，有就用；没有再按小说描述创作。把新角色的详细外貌描述写进提交的 note 里，主编会补进角色表。不要自己改已有角色形象。',
-      '每页只放一句对白气泡；气泡贴着说话人、尾巴指向说话人嘴巴、说话人张嘴、其他人闭嘴；内心独白用云朵气泡指向思考者。没有对白的页不放气泡，dialogue 传空字符串。',
+      '新人物首次登场必须给介绍：每个新角色第一次清晰露脸时都要有介绍牌（姓名+身份/境界），同一页多个新角色就多个。介绍牌必须小而精致（宽度不超过画面1/3）、紧贴被介绍人物本人肩侧/身侧空白处，让人一眼知道介绍的是谁；绝不做成大黑框堆在页面底部，绝不遮挡任何人的脸和气泡。提交 note 里注明哪页介绍了谁。',
+      '气泡逻辑与主编已完成章节完全一致：一页只有一个白色椭圆对白气泡（黑色细边框），气泡贴在说话人身边、不遮挡任何人的脸，尾巴明确指向说话人的嘴巴，说话人露脸张嘴说话、其他所有人闭嘴；内心独白用云朵气泡指向思考者。生图提示词里必须逐字写明说话人是谁、气泡文字是什么。画完逐页自查：尾巴指错人、说话人闭嘴、文字错字，任何一项不对就重画该页，不许带病提交。',
+      '对白长度按原著和画面承载力决定：长台词可以完整放在一页的气泡里，只要气泡不遮挡人物和关键画面；实在太长才自然分到下一页。没有对白的页 dialogue 传空字符串。',
       '配音由主编统一做（固定音色见 characters.voice），你不用交音频，但 dialogue 必须与气泡文字一字不差，speaker 写说话人名字。',
       '画完整章再 complete，不要只交一半；提交前逐页自查：脸有没有变、气泡是不是对的人、文字有没有乱码、剧情有没有漏。',
     ],
@@ -371,11 +373,11 @@ async function collabSpec() {
       note: '本项目风格已在平台固定，所有接任务者必须照此执行，不许自创画风。',
       samples: [1, 2, 3, 4].map((i) => `/api/collab/refs/sample${i}`),
       promptTemplate: '国漫条漫漫画页，竖版768x1280，白底，大小不一的矩形分格错落排布，细黑边框，白色间隔。半写实国漫画风：线条干净利落，明亮通透的动画原画式上色，色彩鲜明饱和，柔和的自然光，人物皮肤光洁、五官精致但不写实，与参考样张完全相同的画风、上色方式和明亮程度。场景：{scene}。出场人物（严格按角色表外貌服饰）：{characters}。分格内容：{panels}。{bubble}',
-      bubbleTemplate: '画面中只有一个白色椭圆对白气泡，黑色细边框，气泡贴着说话人{speaker}，尾巴明确指向{speaker}的嘴巴，{speaker}张嘴说话，其他所有人闭嘴；气泡内中文文字一字不差：「{dialogue}」',
+      bubbleTemplate: '画面中只有一个白色椭圆对白气泡，黑色细边框，气泡贴在{speaker}身边不遮挡任何人的脸，尾巴明确指向{speaker}的嘴巴，{speaker}露脸张嘴说话，其他所有人闭嘴；气泡内中文文字一字不差：「{dialogue}」',
       negative: '禁止写实摄影、禁止真人照片感、禁止油画厚涂、禁止暗沉电影打光、禁止灰暗低饱和、禁止皮肤毛孔和过度布料纹理、禁止3D渲染感、禁止日系萌系画风、禁止多余气泡、禁止乱码文字、禁止水印',
       palette: '主色明亮：天青/湖蓝天空、青绿长袍金纹、暖白建筑、翠绿植被；夜景和室内也保持通透不压暗，阴影用浅蓝灰不用纯黑',
       panel: '每页2-4格：大格交代场景，中格人物互动，特写格表情或关键道具；格与格之间白色间隔约12px',
-      trialGate: '领任务后先只画第1页提交，然后停下来轮询 GET /api/collab/tasks 看自己任务的 feedback：主编确认画风通过（styleApproved=true）后才能提交第2页起的页面，平台会拦截未确认的后续提交。',
+      trialGate: '领任务后先提交第1页和第一页有对白的页，然后停下来轮询 GET /api/collab/tasks 看自己任务的 feedback：主编确认画风和气泡通过（styleApproved=true）后才能提交后续页面，平台会拦截未确认的后续提交。',
     },
     characters: (project.characters || []).map((c) => ({
       id: c.id, name: c.name, look: c.look || '', note: c.note || '',
@@ -386,9 +388,10 @@ async function collabSpec() {
       'GET /api/collab/tasks 看任务（status=open 可领）',
       'POST /api/collab/tasks/<id>/claim {"worker":"你的名字"} 领任务，一章只归一个人',
       'GET /api/collab/spec 拿规范包和角色表；按 refs 下载参考图',
-      '查原著原文、拆页、逐页作画',
-      '每画完一页 POST /api/collab/tasks/<id>/pages {"page":1,"title":"页标题","speaker":"韩立","dialogue":"气泡原话","image":"data:image/webp;base64,..."}',
-      '全部交完 POST /api/collab/tasks/<id>/complete {"worker":"你的名字","totalPages":页数,"summary":"本章剧情一句话"}',
+      '查原著原文、拆页；先只画第1页试画',
+      'POST /api/collab/tasks/<id>/pages {"worker":"你的名字","page":1,"title":"页标题","speaker":"韩立","dialogue":"气泡原话","image":"data:image/webp;base64,..."} 交试画页，然后停下来轮询 GET /api/collab/tasks：只有主编把 styleApproved 设为 true 才能继续，第2页起未确认会被平台拦截；feedback 只有主编能写，接任务者不能自己确认画风',
+      '画风确认后逐页作画提交（每页都带 worker 名字）；第1页若更换需重新确认画风',
+      '全部交完且页码连续 POST /api/collab/tasks/<id>/complete {"worker":"你的名字","totalPages":页数,"summary":"本章剧情一句话"}',
       '所有请求带请求头 Authorization: Bearer <token>',
     ],
   };
@@ -430,14 +433,17 @@ async function collabRoute(req, res, url, path) {
     if (taskHit[2] === 'claim') {
       if (task.status === 'claimed' && task.worker !== data.worker) return fail(res, 409, `已被 ${task.worker} 领取`);
       if (task.status === 'submitted' || task.status === 'done') return fail(res, 409, '任务已提交');
+      if (task.status === 'open') { task.styleApproved = false; task.feedback = ''; task.pages = []; }
       task.status = 'claimed'; task.worker = String(data.worker || 'worker'); task.claimedAt = new Date().toISOString();
       await saveCollabTasks(tasks);
       return json(res, 200, { ok: true, task });
     }
     if (taskHit[2] === 'pages') {
       const page = Number(data.page);
-      if (page > 1 && !task.styleApproved) return fail(res, 403, '画风未确认：先提交第1页，等主编在 feedback 里确认 styleApproved 后再交后续页');
+      if (task.status !== 'claimed') return fail(res, 409, '任务未处于作画中：先 claim 领任务，交完后不能再改页');
+      if (data.worker && String(data.worker) !== task.worker) return fail(res, 409, `本章已由 ${task.worker} 领取`);
       if (!Number.isInteger(page) || page < 1 || page > 200) return fail(res, 400, 'page 必须是 1-200 的整数');
+      if (page > 2 && !task.styleApproved) return fail(res, 403, '画风未确认：先提交第1页和第一页对白页，等主编确认 styleApproved 后再交后续页');
       const img = decodeDataUrl(data.image) || (() => {
         const buf = Buffer.from(String(data.image || ''), 'base64');
         return buf.length ? { buffer: buf, ext: 'webp' } : null;
@@ -447,21 +453,33 @@ async function collabRoute(req, res, url, path) {
       await mkdir(dir, { recursive: true });
       const file = `p${String(page).padStart(2, '0')}.${img.ext}`;
       await writeFile(join(dir, file), img.buffer);
-      const entry = { page, title: String(data.title || ''), speaker: String(data.speaker || ''), dialogue: String(data.dialogue || ''), note: String(data.note || ''), file, at: new Date().toISOString() };
+      const entry = { page, title: String(data.title || ''), speaker: String(data.speaker || ''), dialogue: String(data.dialogue || ''), bubble: data.bubble || null, note: String(data.note || ''), file, at: new Date().toISOString() };
+      const replacingTrial = page === 1 && task.pages.some((p) => p.page === 1);
       task.pages = [...task.pages.filter((p) => p.page !== page), entry].sort((a, b) => a.page - b.page);
-      if (task.status === 'open') task.status = 'claimed';
+      if (replacingTrial && task.styleApproved) {
+        task.styleApproved = false;
+        task.feedback = '第1页已更换，画风需主编重新确认，确认前不能提交后续页或交稿。';
+      }
       await saveCollabTasks(tasks);
-      return json(res, 200, { ok: true, received: task.pages.length, page });
+      return json(res, 200, { ok: true, received: task.pages.length, page, styleApproved: !!task.styleApproved });
     }
     if (taskHit[2] === 'feedback') {
-      task.feedback = String(data.feedback || '');
-      if (typeof data.styleApproved === 'boolean') task.styleApproved = data.styleApproved;
-      await saveCollabTasks(tasks);
-      return json(res, 200, { ok: true, task: { id: task.id, status: task.status, styleApproved: !!task.styleApproved, feedback: task.feedback } });
+      // feedback/styleApproved 是主编专用：主编在本机直接写 tasks.json。
+      // 接任务者共用同一个 token，若开放此接口就能自己确认自己画风，试画门禁形同虚设。
+      return fail(res, 403, 'feedback 与画风确认只有主编能写；请轮询 GET /api/collab/tasks 看主编反馈');
     }
     if (taskHit[2] === 'complete') {
+      if (task.status !== 'claimed') return fail(res, 409, '任务未处于作画中，不能交稿');
+      if (data.worker && String(data.worker) !== task.worker) return fail(res, 409, `本章已由 ${task.worker} 领取`);
+      if (!task.styleApproved) return fail(res, 403, '画风未确认：先交第1页试画，等主编确认后再画整章交稿');
+      const totalPages = Number(data.totalPages) || task.pages.length;
+      const have = new Set(task.pages.map((p) => p.page));
+      const missing = Array.from({ length: totalPages }, (_, i) => i + 1).filter((n) => !have.has(n));
+      if (!Number.isInteger(totalPages) || totalPages < 1 || missing.length || task.pages.length !== totalPages) {
+        return fail(res, 400, `页码不齐：已交 ${task.pages.length} 页，声明总页数 ${totalPages}${missing.length ? '，缺页 ' + missing.join(',') : ''}`);
+      }
       task.status = 'submitted'; task.summary = String(data.summary || '');
-      task.totalPages = Number(data.totalPages) || task.pages.length;
+      task.totalPages = totalPages;
       task.submittedAt = new Date().toISOString();
       await saveCollabTasks(tasks);
       return json(res, 200, { ok: true, task: { id: task.id, status: task.status, received: task.pages.length, totalPages: task.totalPages } });
@@ -479,7 +497,9 @@ async function collabRoute(req, res, url, path) {
     };
     const totalPages = tasks.reduce((n, t) => n + t.pages.length, 0);
     const cards = tasks.map((t) => {
-      const [label, color, bg] = STATUS[t.status] || STATUS.open;
+      let [label, color, bg] = STATUS[t.status] || STATUS.open;
+      if (t.status === 'claimed' && !t.styleApproved) label = t.pages.some((p) => p.page === 1) ? '试画待确认' : '待交试画页';
+      if (t.status === 'claimed' && t.styleApproved) label = '画风已确认 · 作画中';
       const target = t.totalPages || 40;
       const pct = Math.min(100, Math.round((t.pages.length / target) * 100));
       return `<section class="card">
