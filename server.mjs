@@ -449,13 +449,100 @@ async function collabRoute(req, res, url, path) {
   if (path === '/collab' && req.method === 'GET') {
     const tasks = await collabTasks();
     const esc = (s) => String(s || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-    const cards = tasks.map((t) => `<section><h2>第${t.chapter}章《${esc(t.title)}》 <small>${esc(t.status)}${t.worker ? ' · ' + esc(t.worker) : ''} · 已交 ${t.pages.length} 页</small></h2>
-      ${t.summary ? `<p>${esc(t.summary)}</p>` : ''}
-      <div class="grid">${t.pages.map((p) => `<figure><img loading="lazy" src="collab/img/${t.id}/${p.file}"><figcaption>p${p.page} ${esc(p.title)}<br>${esc(p.speaker)}：${esc(p.dialogue)}</figcaption></figure>`).join('')}</div></section>`).join('');
-    const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-      <title>协作任务看板</title><style>body{font-family:system-ui;background:#111;color:#eee;margin:16px}small{color:#999;font-weight:normal}
-      .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}figure{margin:0}img{width:100%;display:block}
-      figcaption{font-size:12px;color:#aaa;padding:4px 0}</style><h1>协作任务看板</h1>${cards}`;
+    const STATUS = {
+      open: ['待领取', '#8b93a7', 'rgba(139,147,167,.16)'],
+      claimed: ['作画中', '#f5b84c', 'rgba(245,184,76,.16)'],
+      submitted: ['待验收', '#4cc9f0', 'rgba(76,201,240,.16)'],
+      done: ['已合并', '#51d88a', 'rgba(81,216,138,.16)'],
+    };
+    const totalPages = tasks.reduce((n, t) => n + t.pages.length, 0);
+    const cards = tasks.map((t) => {
+      const [label, color, bg] = STATUS[t.status] || STATUS.open;
+      const target = t.totalPages || 40;
+      const pct = Math.min(100, Math.round((t.pages.length / target) * 100));
+      return `<section class="card">
+        <div class="card-head">
+          <div>
+            <div class="chapter">第 ${t.chapter} 章</div>
+            <h2>《${esc(t.title)}》</h2>
+          </div>
+          <span class="badge" style="color:${color};background:${bg}"><i style="background:${color}"></i>${label}</span>
+        </div>
+        <div class="meta">
+          <span>${t.worker ? '画手 · ' + esc(t.worker) : '还没有账号领取'}</span>
+          <span>已交 <b>${t.pages.length}</b>${t.totalPages ? ' / ' + t.totalPages : ''} 页</span>
+        </div>
+        <div class="bar"><div class="fill" style="width:${pct}%;background:${color}"></div></div>
+        ${t.summary ? `<p class="summary">${esc(t.summary)}</p>` : ''}
+        ${t.pages.length ? `<div class="grid">${t.pages.map((p) => `<figure onclick="zoom(this)">
+            <img loading="lazy" src="collab/img/${t.id}/${p.file}" alt="">
+            <figcaption><span class="pno">p${p.page}</span> ${esc(p.title)}${p.dialogue ? `<br><span class="line">${esc(p.speaker)}：${esc(p.dialogue)}</span>` : ''}</figcaption>
+          </figure>`).join('')}</div>`
+        : `<div class="empty">${t.status === 'open' ? '把接任务说明发给其他账号，领走这一章' : '画手作画中，交页后这里实时显示'}</div>`}
+      </section>`;
+    }).join('');
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      <meta http-equiv="refresh" content="30">
+      <title>协作任务看板 · 凡人修仙传</title>
+      <style>
+        *{box-sizing:border-box;margin:0}
+        body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;background:#0d0f14;color:#e8eaf0;min-height:100vh}
+        .wrap{max-width:1080px;margin:0 auto;padding:28px 18px 60px}
+        header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:22px}
+        .kicker{color:#e63946;font-size:13px;font-weight:700;letter-spacing:.35em}
+        h1{font-size:30px;margin-top:6px}
+        .sub{color:#8b93a7;font-size:14px;margin-top:6px}
+        .stats{display:flex;gap:10px}
+        .stat{background:#161a23;border:1px solid #232836;border-radius:14px;padding:10px 18px;text-align:center}
+        .stat b{font-size:22px;display:block}
+        .stat span{color:#8b93a7;font-size:12px}
+        .back{color:#8b93a7;text-decoration:none;font-size:14px}
+        .back:hover{color:#fff}
+        .card{background:#161a23;border:1px solid #232836;border-radius:20px;padding:22px;margin-bottom:18px}
+        .card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+        .chapter{color:#8b93a7;font-size:13px;letter-spacing:.2em}
+        h2{font-size:24px;margin-top:4px}
+        .badge{display:inline-flex;align-items:center;gap:7px;padding:6px 14px;border-radius:999px;font-size:13px;font-weight:600;white-space:nowrap}
+        .badge i{width:8px;height:8px;border-radius:50%}
+        .meta{display:flex;justify-content:space-between;gap:12px;color:#8b93a7;font-size:14px;margin:14px 0 8px;flex-wrap:wrap}
+        .meta b{color:#fff}
+        .bar{height:8px;background:#232836;border-radius:999px;overflow:hidden}
+        .fill{height:100%;border-radius:999px;transition:width .5s}
+        .summary{color:#c6cbda;font-size:14px;line-height:1.7;margin-top:14px}
+        .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:14px;margin-top:18px}
+        figure{background:#0d0f14;border:1px solid #232836;border-radius:14px;overflow:hidden;cursor:zoom-in}
+        figure img{width:100%;aspect-ratio:3/5;object-fit:cover;display:block}
+        figcaption{font-size:12px;color:#c6cbda;line-height:1.6;padding:8px 10px}
+        .pno{color:#e63946;font-weight:700}
+        .line{color:#8b93a7}
+        .empty{border:1.5px dashed #2b3145;border-radius:14px;color:#69718a;text-align:center;padding:34px 16px;margin-top:18px;font-size:14px}
+        #zoom{position:fixed;inset:0;background:rgba(0,0,0,.92);display:none;align-items:center;justify-content:center;z-index:50;cursor:zoom-out;padding:18px}
+        #zoom img{max-width:min(560px,100%);max-height:100%;border-radius:10px}
+        footer{color:#69718a;font-size:12px;text-align:center;margin-top:8px}
+        @media(max-width:640px){h1{font-size:24px}.grid{grid-template-columns:repeat(auto-fill,minmax(118px,1fr))}.card{padding:16px}}
+      </style></head><body><div class="wrap">
+      <header>
+        <div>
+          <div class="kicker">凡人修仙传 · 协作连载</div>
+          <h1>协作任务看板</h1>
+          <div class="sub">其他账号领章作画，这里实时看进度 · 每 30 秒自动刷新</div>
+        </div>
+        <div class="stats">
+          <div class="stat"><b>${tasks.length}</b><span>任务章</span></div>
+          <div class="stat"><b>${tasks.filter((t) => t.status !== 'open').length}</b><span>已领取</span></div>
+          <div class="stat"><b>${totalPages}</b><span>已交页数</span></div>
+        </div>
+      </header>
+      <p style="margin-bottom:18px"><a class="back" href="./">← 返回漫画工作室</a></p>
+      ${cards}
+      <footer>交稿后由主编验收、配音并合并进阅读模式</footer>
+      </div>
+      <div id="zoom" onclick="this.style.display='none'"><img alt=""></div>
+      <script>
+        function zoom(fig){var z=document.getElementById('zoom');z.querySelector('img').src=fig.querySelector('img').src;z.style.display='flex';}
+      </script>
+      </body></html>`;
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
     return res.end(html);
   }
