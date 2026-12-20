@@ -212,6 +212,9 @@ const MIME = {
   '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
   '.woff2': 'font/woff2',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.mp4': 'video/mp4',
 };
 
 function json(res, status, data) {
@@ -569,8 +572,15 @@ async function route(req, res, url) {
         const imgFile = join(ARCHIVE, 'projects', slug, 'images', img.split('/').pop());
         const audioFile = page.audio ? join(ARCHIVE, 'projects', slug, 'audio', page.audio.split('/').pop()) : '';
         const seg = join(outDir, `seg-${pid}.mp4`);
-        const args = ['-y', '-loglevel', 'error', '-loop', '1', '-framerate', '2', '-i', imgFile];
-        if (audioFile && existsSync(audioFile)) args.push('-i', audioFile, '-c:a', 'aac', '-shortest');
+        let audioDur = '';
+        if (audioFile && existsSync(audioFile)) {
+          const { stdout } = await run('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', audioFile]);
+          audioDur = String(stdout).trim();
+        }
+        const args = ['-y', '-loglevel', 'error', '-loop', '1', '-framerate', '2'];
+        if (audioDur) args.push('-t', audioDur);
+        args.push('-i', imgFile);
+        if (audioFile && existsSync(audioFile)) args.push('-i', audioFile, '-c:a', 'aac');
         else args.push('-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-t', '3', '-c:a', 'aac');
         args.push('-vf', 'scale=768:1280:force_original_aspect_ratio=decrease,pad=768:1280:(ow-iw)/2:(oh-ih)/2,format=yuv420p', '-r', '2', '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage', seg);
         await run('ffmpeg', args);

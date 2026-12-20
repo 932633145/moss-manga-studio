@@ -185,7 +185,7 @@ export default function ReaderPage({ projectId }) {
         ${loaded
           ? (p.cover ? html`<img src=${p.cover} alt=${p.title || ''} decoding="async" style=${`aspect-ratio:${ratio}`} />` : html`<div class="reader-empty" style=${`aspect-ratio:${ratio}`}>这一页还没有图</div>`)
           : html`<div class="reader-placeholder" style=${`aspect-ratio:${ratio}`}></div>`}
-        ${loaded && p.audio ? html`<button class="reader-voice-btn" title="播放配音" onClick=${(e) => { const a = e.currentTarget.parentElement.querySelector('.reader-audio'); document.querySelectorAll('.reader-audio').forEach((x) => { if (x !== a) x.pause(); }); if (a.paused) a.play().catch(() => {}); else a.pause(); }}>🔊</button><audio class="reader-audio" preload="none" src=${p.audio}></audio>` : null}
+        ${loaded && p.audio ? html`<button class="reader-voice-btn" title="播放配音" onClick=${(e) => { const a = e.currentTarget.parentElement.querySelector('.reader-audio'); document.querySelectorAll('.reader-audio').forEach((x) => { if (x !== a) x.pause(); }); if (a.paused) a.play().catch(() => {}); else a.pause(); }}>🔊</button><audio class="reader-audio" preload="auto" src=${p.audio}></audio>` : null}
         ${p.title ? html`<figcaption>${p.title}</figcaption>` : null}
       </figure>`;
       })}
