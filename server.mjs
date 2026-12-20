@@ -356,7 +356,8 @@ async function collabSpec() {
     project: '凡人修仙传漫画（按原著连载）',
     rules: [
       '先查原著本章原文再拆页：还原原著、不删减、不压缩、不改顺序，剧情细节一个不能丢，页数由剧情决定（通常30-48页）。',
-      '画风排版：国漫条漫——白底、大小不一的矩形分格错落排布、细黑边框、白色间隔、线条干净色彩明亮、半写实国漫人物。参考图 GET /api/collab/refs/style（带token）。',
+      '画风排版：国漫条漫——白底、大小不一的矩形分格错落排布、细黑边框、白色间隔、线条干净、色彩明亮通透、半写实国漫人物（接近动画原画的干净上色）。禁止写实摄影感、禁止油画/厚涂、禁止暗沉电影感打光、禁止过度细节的皮肤毛孔和布料纹理。',
+      '锁画风（最重要）：每一页生图时，必须把 GET /api/collab/refs/sample（已通过的成稿页）和出场角色三视图作为参考图真正传给生图工具，只看一眼不传图不算；提示词里写明与参考图完全相同的画风、上色和明亮程度。画完第一页先提交 page=1 并停下来等主编在任务 feedback 里确认画风对了，再继续画整章，避免整章画风跑偏。',
       '一页一张图，竖版 768x1280。',
       '人物一致性：严格按 characters 里的外貌服饰描述画；有三视图的角色先下载 sheetRef 参考图，作画时把出场角色三视图作为参考图传入。韩立形象参考 GET /api/collab/refs/hanli。',
       '新角色：先上网搜有没有现成的动画/漫画/官方形象，有就用；没有再按小说描述创作。把新角色的详细外貌描述写进提交的 note 里，主编会补进角色表。不要自己改已有角色形象。',
@@ -364,7 +365,18 @@ async function collabSpec() {
       '配音由主编统一做（固定音色见 characters.voice），你不用交音频，但 dialogue 必须与气泡文字一字不差，speaker 写说话人名字。',
       '画完整章再 complete，不要只交一半；提交前逐页自查：脸有没有变、气泡是不是对的人、文字有没有乱码、剧情有没有漏。',
     ],
-    refs: { style: '/api/collab/refs/style', hanli: '/api/collab/refs/hanli' },
+    refs: { style: '/api/collab/refs/style', sample: '/api/collab/refs/sample', hanli: '/api/collab/refs/hanli',
+      samples: [1, 2, 3, 4].map((i) => `/api/collab/refs/sample${i}`) },
+    styleLock: {
+      note: '本项目风格已在平台固定，所有接任务者必须照此执行，不许自创画风。',
+      samples: [1, 2, 3, 4].map((i) => `/api/collab/refs/sample${i}`),
+      promptTemplate: '国漫条漫漫画页，竖版768x1280，白底，大小不一的矩形分格错落排布，细黑边框，白色间隔。半写实国漫画风：线条干净利落，明亮通透的动画原画式上色，色彩鲜明饱和，柔和的自然光，人物皮肤光洁、五官精致但不写实，与参考样张完全相同的画风、上色方式和明亮程度。场景：{scene}。出场人物（严格按角色表外貌服饰）：{characters}。分格内容：{panels}。{bubble}',
+      bubbleTemplate: '画面中只有一个白色椭圆对白气泡，黑色细边框，气泡贴着说话人{speaker}，尾巴明确指向{speaker}的嘴巴，{speaker}张嘴说话，其他所有人闭嘴；气泡内中文文字一字不差：「{dialogue}」',
+      negative: '禁止写实摄影、禁止真人照片感、禁止油画厚涂、禁止暗沉电影打光、禁止灰暗低饱和、禁止皮肤毛孔和过度布料纹理、禁止3D渲染感、禁止日系萌系画风、禁止多余气泡、禁止乱码文字、禁止水印',
+      palette: '主色明亮：天青/湖蓝天空、青绿长袍金纹、暖白建筑、翠绿植被；夜景和室内也保持通透不压暗，阴影用浅蓝灰不用纯黑',
+      panel: '每页2-4格：大格交代场景，中格人物互动，特写格表情或关键道具；格与格之间白色间隔约12px',
+      trialGate: '领任务后先只画第1页提交，然后停下来轮询 GET /api/collab/tasks 看自己任务的 feedback：主编确认画风通过（styleApproved=true）后才能提交第2页起的页面，平台会拦截未确认的后续提交。',
+    },
     characters: (project.characters || []).map((c) => ({
       id: c.id, name: c.name, look: c.look || '', note: c.note || '',
       voice: c.voice || (project.voices || {})[c.name] || '',
@@ -398,6 +410,9 @@ async function collabRoute(req, res, url, path) {
     const studio = join(import.meta.dirname, '..');
     if (name === 'style') return sendFile(res, join(studio, 'guoman-layout-ref.jpg'));
     if (name === 'hanli') return sendFile(res, join(studio, 'hanli-anime-ref.jpg'));
+    if (name === 'sample') return sendFile(res, join(studio, 'style-samples', 'sample1.webp'));
+    const sampleHit = name.match(/^sample([1-4])$/);
+    if (sampleHit) return sendFile(res, join(studio, 'style-samples', `sample${sampleHit[1]}.webp`));
     if (name.startsWith('char-')) {
       const project = JSON.parse(await readFile(join(ARCHIVE, 'projects', COLLAB_PROJECT, 'project.json'), 'utf8'));
       const c = (project.characters || []).find((x) => x.id === name.slice(5));
@@ -405,7 +420,7 @@ async function collabRoute(req, res, url, path) {
     }
     return fail(res, 404, '参考图不存在');
   }
-  const taskHit = path.match(/^\/api\/collab\/tasks\/([a-z0-9-]+)\/(claim|pages|complete)$/);
+  const taskHit = path.match(/^\/api\/collab\/tasks\/([a-z0-9-]+)\/(claim|pages|complete|feedback)$/);
   if (taskHit && req.method === 'POST') {
     if (!collabAuthed(req)) return fail(res, 401, '需要 Bearer token');
     const tasks = await collabTasks();
@@ -421,6 +436,7 @@ async function collabRoute(req, res, url, path) {
     }
     if (taskHit[2] === 'pages') {
       const page = Number(data.page);
+      if (page > 1 && !task.styleApproved) return fail(res, 403, '画风未确认：先提交第1页，等主编在 feedback 里确认 styleApproved 后再交后续页');
       if (!Number.isInteger(page) || page < 1 || page > 200) return fail(res, 400, 'page 必须是 1-200 的整数');
       const img = decodeDataUrl(data.image) || (() => {
         const buf = Buffer.from(String(data.image || ''), 'base64');
@@ -436,6 +452,12 @@ async function collabRoute(req, res, url, path) {
       if (task.status === 'open') task.status = 'claimed';
       await saveCollabTasks(tasks);
       return json(res, 200, { ok: true, received: task.pages.length, page });
+    }
+    if (taskHit[2] === 'feedback') {
+      task.feedback = String(data.feedback || '');
+      if (typeof data.styleApproved === 'boolean') task.styleApproved = data.styleApproved;
+      await saveCollabTasks(tasks);
+      return json(res, 200, { ok: true, task: { id: task.id, status: task.status, styleApproved: !!task.styleApproved, feedback: task.feedback } });
     }
     if (taskHit[2] === 'complete') {
       task.status = 'submitted'; task.summary = String(data.summary || '');
@@ -473,7 +495,7 @@ async function collabRoute(req, res, url, path) {
           <span>已交 <b>${t.pages.length}</b>${t.totalPages ? ' / ' + t.totalPages : ''} 页</span>
         </div>
         <div class="bar"><div class="fill" style="width:${pct}%;background:${color}"></div></div>
-        ${t.summary ? `<p class="summary">${esc(t.summary)}</p>` : ''}
+        ${t.summary ? `<p class="summary">${esc(t.summary)}</p>` : ''}${t.feedback ? `<p class="summary" style="color:#f5b84c">主编反馈：${esc(t.feedback)}</p>` : ''}
         ${t.pages.length ? `<div class="grid">${t.pages.map((p) => `<figure onclick="zoom(this)">
             <img loading="lazy" src="collab/img/${t.id}/${p.file}" alt="">
             <figcaption><span class="pno">p${p.page}</span> ${esc(p.title)}${p.dialogue ? `<br><span class="line">${esc(p.speaker)}：${esc(p.dialogue)}</span>` : ''}</figcaption>
