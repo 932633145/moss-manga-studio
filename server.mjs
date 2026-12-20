@@ -331,10 +331,32 @@ const COLLAB_PROJECT = 'proj-ubm1kw';
 const collabToken = () => {
   try { return readFileSync(join(import.meta.dirname, '..', 'collab-token.txt'), 'utf8').trim(); } catch { return ''; }
 };
-const collabAuthed = (req) => {
-  const token = collabToken();
-  return !!token && (req.headers.authorization || '') === `Bearer ${token}`;
+const collabWorkerTokens = () => {
+  try { return JSON.parse(readFileSync(join(import.meta.dirname, '..', 'collab-tokens.json'), 'utf8')); } catch { return {}; }
 };
+const collabAuthWorker = (req) => {
+  const given = (req.headers.authorization || '').replace(/^Bearer /, '');
+  if (given && given === collabToken()) return '*';
+  const map = collabWorkerTokens();
+  return map[given] || '';
+};
+const collabAuthed = (req) => !!collabAuthWorker(req);
+// 超时释放：领后2小时没交试画、或6小时没新页，自动回池
+async function collabReleaseStale(tasks) {
+  const now = Date.now(); let changed = false;
+  for (const t of tasks) {
+    if (t.status !== 'claimed') continue;
+    const last = Math.max(Date.parse(t.claimedAt || 0) || 0, ...(t.pages || []).map((pg) => Date.parse(pg.at || 0) || 0));
+    const limit = (t.pages || []).length ? 6 * 3600e3 : 2 * 3600e3;
+    if (last && now - last > limit) {
+      t.releasedFrom = t.worker; t.releasedAt = new Date().toISOString();
+      t.status = 'open'; t.worker = ''; t.pages = []; t.styleApproved = false; t.planApproved = false; t.plan = null;
+      t.feedback = '上一位画手超时未交，已自动释放回任务池。'; changed = true;
+    }
+  }
+  if (changed) await saveCollabTasks(tasks);
+  return tasks;
+}
 async function collabTasks() {
   await mkdir(COLLAB_DIR, { recursive: true });
   const file = join(COLLAB_DIR, 'tasks.json');
@@ -364,7 +386,7 @@ async function collabSpec() {
       '新人物首次登场必须给介绍：每个新角色第一次清晰露脸时都要有介绍牌（姓名+身份/境界），同一页多个新角色就多个。介绍牌必须小而精致（宽度不超过画面1/3）、紧贴被介绍人物本人肩侧/身侧空白处，让人一眼知道介绍的是谁；绝不做成大黑框堆在页面底部，绝不遮挡任何人的脸和气泡。提交 note 里注明哪页介绍了谁。',
       '气泡逻辑：一页按实际对白量放气泡，可多气泡多说话人，每句一个白色椭圆气泡（黑色细边框），气泡贴在说话人身边、不遮挡任何人的脸，尾巴明确指向说话人的嘴巴，说话人露脸张嘴、其他人闭嘴；内心独白用云朵气泡。提示词逐字写明每句是谁说的、气泡文字是什么。',
       '对白长度按原著和画面承载力决定：长台词可以完整放在一页的气泡里，只要气泡不遮挡人物和关键画面；实在太长才自然分到下一页。没有对白的页 dialogue 传空字符串。',
-      '配音由主编统一做（固定音色见 characters.voice），你不用交音频，但 dialogue 必须与气泡文字一字不差，speaker 写说话人名字。',
+      '配音由主编合并时统一做（固定音色参数见 characters.voice，存角色表），接任务者不用交音频；dialogue 必须与气泡文字一字不差，speaker 写第一句说话人，note 写全部 lines 顺序。',
       '画完整章再 complete，不要只交一半；提交前逐页自查：脸有没有变、气泡是不是对的人、文字有没有乱码、剧情有没有漏。',
     ],
     refs: { style: '/api/collab/refs/style', sample: '/api/collab/refs/sample', hanli: '/api/collab/refs/hanli',
@@ -388,7 +410,7 @@ async function collabSpec() {
         '4. 每页图生图：把样张1 + 出场人物三视图作为参考图真正传给生图工具（只看不传=没锁），提示词用 styleLock.promptTemplate 填 scene/characters/panels/bubble，并带 negative。',
         '5. 气泡：每句一个白椭圆气泡贴说话人、尾巴指嘴、说话人张嘴其他人闭嘴、文字一字不差；新人物登场小介绍牌贴本人身侧。',
         '6. 逐页看图自查（必须真的打开图看）：①脸/发型/服装与三视图一致 ②每个气泡尾巴指对说话人嘴巴 ③说话人张嘴、旁人闭嘴 ④文字无错字乱码 ⑤画风与样张一致明亮通透 ⑥介绍牌贴对人。任何一项不对就重画该页，改提示词点名问题再画，直到全过才提交。交初稿必退稿。',
-        '7. 先交第1页+第一页有对白页试画，等 styleApproved=true 再画整章；整章画完逐页提交，dialogue 多句用 | 分隔且与气泡逐句一致、speaker 写第一句说话人、note 写全部 lines 顺序。',
+        '7. 先交第1页+第一页有对白页试画，等 styleApproved=true 再画整章；整章逐页提交，每页 {page,title,speaker,dialogue(多句用 | 分隔与气泡逐句一致),note(全部 lines 顺序),image}，配音主编合并时统一做。',
         '8. complete 前整章复查一遍：剧情无漏、页序正确、人物前后一致。',
       ],
       qcChecklist: ['与三视图同脸同装','气泡尾巴指对嘴','说话人张嘴旁人闭嘴','无错字乱码','画风同于样张','介绍牌贴对人','剧情不删减'],
@@ -399,6 +421,13 @@ async function collabSpec() {
       voice: c.voice || (project.voices || {})[c.name] || '',
       sheetRef: c.sheet ? `/api/collab/refs/char-${c.id}` : '',
     })),
+    platform: {
+      plan: '领任务后先交拆页计划 POST /api/collab/tasks/<id>/plan {worker, plan:[{page,title,scene,lines:[{speaker,dialogue}],intros:[[名字,身份]]}]}，主编审 planApproved；没交计划不能 complete。试画页可与计划同时交。',
+      newCharacters: '新角色用 POST /api/collab/tasks/<id>/characters {worker,id,name,look,note,voice,sheet(三视图base64)} 回传，主编直接入角色表固化形象配音。',
+      timeout: '领任务后2小时没交试画页、或作画中6小时没新页，任务自动释放回池；长时间作画请先交已画页保活。',
+      pageFeedback: '主编逐页验收，问题写在任务 pageFeedback 里（{页号:问题}），作画中请轮询 GET /api/collab/tasks 看自己任务的 feedback/pageFeedback，错页当场重画再交，不要等整章交完。',
+      identity: '每位画手有独立 token，worker 名字必须与 token 对应；交稿质量按画手记录。',
+    },
     workflow: [
       'GET /api/collab/tasks 看任务（status=open 可领）',
       'POST /api/collab/tasks/<id>/claim {"worker":"你的名字"} 领任务，一章只归一个人',
@@ -438,13 +467,18 @@ async function collabRoute(req, res, url, path) {
     }
     return fail(res, 404, '参考图不存在');
   }
-  const taskHit = path.match(/^\/api\/collab\/tasks\/([a-z0-9-]+)\/(claim|pages|complete|feedback)$/);
+  const taskHit = path.match(/^\/api\/collab\/tasks\/([a-z0-9-]+)\/(claim|pages|complete|feedback|plan|characters)$/);
   if (taskHit && req.method === 'POST') {
     if (!collabAuthed(req)) return fail(res, 401, '需要 Bearer token');
-    const tasks = await collabTasks();
+    const tasks = await collabReleaseStale(await collabTasks());
     const task = tasks.find((t) => t.id === taskHit[1]);
     if (!task) return fail(res, 404, '任务不存在');
     const data = await body(req, 16 * 1024 * 1024);
+    const authWorker = collabAuthWorker(req);
+    if (authWorker && authWorker !== '*') {
+      if (data.worker && String(data.worker) !== authWorker) return fail(res, 403, `你的 token 对应画手 ${authWorker}，worker 必须写这个名字`);
+      data.worker = authWorker;
+    }
     if (taskHit[2] === 'claim') {
       if (task.status === 'claimed' && task.worker !== data.worker) return fail(res, 409, `已被 ${task.worker} 领取`);
       if (task.status === 'submitted' || task.status === 'done') return fail(res, 409, '任务已提交');
@@ -468,7 +502,12 @@ async function collabRoute(req, res, url, path) {
       await mkdir(dir, { recursive: true });
       const file = `p${String(page).padStart(2, '0')}.${img.ext}`;
       await writeFile(join(dir, file), img.buffer);
-      const entry = { page, title: String(data.title || ''), speaker: String(data.speaker || ''), dialogue: String(data.dialogue || ''), bubble: data.bubble || null, note: String(data.note || ''), file, at: new Date().toISOString() };
+      let audioFile = '';
+      if (data.audio) {
+        const abuf = Buffer.from(String(data.audio).replace(/^data:[^,]+,/, ''), 'base64');
+        if (abuf.length) { audioFile = `p${String(page).padStart(2, '0')}.mp3`; await writeFile(join(dir, audioFile), abuf); }
+      }
+      const entry = { page, title: String(data.title || ''), speaker: String(data.speaker || ''), dialogue: String(data.dialogue || ''), bubble: data.bubble || null, note: String(data.note || ''), file, audio: audioFile, at: new Date().toISOString() };
       const replacingTrial = page === 1 && task.pages.some((p) => p.page === 1);
       task.pages = [...task.pages.filter((p) => p.page !== page), entry].sort((a, b) => a.page - b.page);
       if (replacingTrial && task.styleApproved) {
@@ -477,6 +516,28 @@ async function collabRoute(req, res, url, path) {
       }
       await saveCollabTasks(tasks);
       return json(res, 200, { ok: true, received: task.pages.length, page, styleApproved: !!task.styleApproved });
+    }
+    if (taskHit[2] === 'plan') {
+      if (task.status !== 'claimed') return fail(res, 409, '先 claim 领任务再交拆页计划');
+      if (data.worker && String(data.worker) !== task.worker) return fail(res, 409, `本章已由 ${task.worker} 领取`);
+      if (!Array.isArray(data.plan) || !data.plan.length) return fail(res, 400, 'plan 需为数组：[{page,title,scene,lines:[{speaker,dialogue}],intros:[[名字,身份]]}]');
+      task.plan = data.plan; task.planApproved = false; task.planAt = new Date().toISOString();
+      task.feedback = '拆页计划已收到，等主编审核（planApproved=true 后再正式作画；试画页可先交）。';
+      await saveCollabTasks(tasks);
+      return json(res, 200, { ok: true, planPages: data.plan.length });
+    }
+    if (taskHit[2] === 'characters') {
+      if (task.status !== 'claimed') return fail(res, 409, '先 claim 领任务');
+      if (data.worker && String(data.worker) !== task.worker) return fail(res, 409, `本章已由 ${task.worker} 领取`);
+      if (!data.name || !data.look) return fail(res, 400, '新角色需 name + look（详细外貌服饰），sheet 传三视图图片 base64');
+      const dir = join(COLLAB_DIR, task.id); await mkdir(dir, { recursive: true });
+      let sheetFile = '';
+      const img = decodeDataUrl(data.sheet);
+      if (img) { sheetFile = `char-${String(data.id || data.name).replace(/[^a-z0-9-]/gi, '')}.${img.ext}`; await writeFile(join(dir, sheetFile), img.buffer); }
+      task.newCharacters = [...(task.newCharacters || []).filter((c) => c.name !== data.name),
+        { id: String(data.id || ''), name: String(data.name), look: String(data.look), note: String(data.note || ''), voice: String(data.voice || ''), sheet: sheetFile, at: new Date().toISOString() }];
+      await saveCollabTasks(tasks);
+      return json(res, 200, { ok: true, characters: task.newCharacters.length });
     }
     if (taskHit[2] === 'feedback') {
       // feedback/styleApproved 是主编专用：主编在本机直接写 tasks.json。
@@ -487,6 +548,7 @@ async function collabRoute(req, res, url, path) {
       if (task.status !== 'claimed') return fail(res, 409, '任务未处于作画中，不能交稿');
       if (data.worker && String(data.worker) !== task.worker) return fail(res, 409, `本章已由 ${task.worker} 领取`);
       if (!task.styleApproved) return fail(res, 403, '画风未确认：先交第1页试画，等主编确认后再画整章交稿');
+      if (!task.plan) return fail(res, 403, '还没交拆页计划：POST /api/collab/tasks/<id>/plan 交计划表（每页场景/台词/新角色），主编核对剧情完整性后才能交稿');
       const totalPages = Number(data.totalPages) || task.pages.length;
       const have = new Set(task.pages.map((p) => p.page));
       const missing = Array.from({ length: totalPages }, (_, i) => i + 1).filter((n) => !have.has(n));
@@ -527,7 +589,7 @@ async function collabRoute(req, res, url, path) {
         </div>
         <div class="meta">
           <span>${t.worker ? '画手 · ' + esc(t.worker) : '还没有账号领取'}</span>
-          <span>已交 <b>${t.pages.length}</b>${t.totalPages ? ' / ' + t.totalPages : ''} 页</span>
+          <span>已交 <b>${t.pages.length}</b>${t.totalPages ? ' / ' + t.totalPages : ''} 页</span><span>${t.plan ? '拆页计划 ' + t.plan.length + ' 页' + (t.planApproved ? ' · 已审' : ' · 待审') : '未交拆页计划'}</span>${(t.newCharacters || []).length ? `<span>新角色 ${t.newCharacters.map((c) => esc(c.name)).join('、')}</span>` : ''}
         </div>
         <div class="bar"><div class="fill" style="width:${pct}%;background:${color}"></div></div>
         ${t.summary ? `<p class="summary">${esc(t.summary)}</p>` : ''}${t.feedback ? `<p class="summary" style="color:#f5b84c">主编反馈：${esc(t.feedback)}</p>` : ''}
