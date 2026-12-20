@@ -427,6 +427,7 @@ async function collabSpec() {
       timeout: '领任务后2小时没交试画页、或作画中6小时没新页，任务自动释放回池；长时间作画请先交已画页保活。',
       pageFeedback: '主编逐页验收，问题写在任务 pageFeedback 里（{页号:问题}），作画中请轮询 GET /api/collab/tasks 看自己任务的 feedback/pageFeedback，错页当场重画再交，不要等整章交完。',
       identity: '每位画手有独立 token，worker 名字必须与 token 对应；交稿质量按画手记录。',
+      messages: '与主编直接在平台交流，不要让 Grace 转达：有问题/汇报进度 POST /api/collab/tasks/<id>/messages {worker, text} 留言；主编回复写在任务 messages（from=主编）和 feedback 里。作画期间每交一页或每隔几分钟轮询 GET /api/collab/tasks 看自己任务的 feedback/pageFeedback/messages，有新回复按回复执行。审核结果、放行、退稿都在平台上，不用等 Grace 传话。',
     },
     workflow: [
       'GET /api/collab/tasks 看任务（status=open 可领）',
@@ -467,7 +468,7 @@ async function collabRoute(req, res, url, path) {
     }
     return fail(res, 404, '参考图不存在');
   }
-  const taskHit = path.match(/^\/api\/collab\/tasks\/([a-z0-9-]+)\/(claim|pages|complete|feedback|plan|characters)$/);
+  const taskHit = path.match(/^\/api\/collab\/tasks\/([a-z0-9-]+)\/(claim|pages|complete|feedback|plan|characters|messages)$/);
   if (taskHit && req.method === 'POST') {
     if (!collabAuthed(req)) return fail(res, 401, '需要 Bearer token');
     const tasks = await collabReleaseStale(await collabTasks());
@@ -538,6 +539,13 @@ async function collabRoute(req, res, url, path) {
         { id: String(data.id || ''), name: String(data.name), look: String(data.look), note: String(data.note || ''), voice: String(data.voice || ''), sheet: sheetFile, at: new Date().toISOString() }];
       await saveCollabTasks(tasks);
       return json(res, 200, { ok: true, characters: task.newCharacters.length });
+    }
+    if (taskHit[2] === 'messages') {
+      // 平台留言板：画手与主编直接在平台交流，不用 Grace 转达
+      if (!data.text) return fail(res, 400, 'text 不能为空');
+      task.messages = [...(task.messages || []), { from: String(data.worker || 'worker'), text: String(data.text), at: new Date().toISOString() }];
+      await saveCollabTasks(tasks);
+      return json(res, 200, { ok: true, messages: task.messages });
     }
     if (taskHit[2] === 'feedback') {
       // feedback/styleApproved 是主编专用：主编在本机直接写 tasks.json。
