@@ -1903,3 +1903,5 @@ body { background: var(--bg); }
 .reader-toc-panel{background:var(--surface,#fff);color:var(--text,#111);width:min(560px,96vw);max-height:70vh;overflow:auto;border-radius:18px 18px 0 0;padding:18px;display:flex;flex-direction:column;gap:8px}
 .reader-toc-item{display:flex;justify-content:space-between;align-items:center;background:rgba(127,127,127,.12);border:none;border-radius:12px;padding:14px 16px;font-size:15px;cursor:pointer;color:inherit;text-align:left}
 .reader-toc-item span{opacity:.6;font-size:13px}
+.reader-placeholder{width:100%;background:#1c1c1c}
+.reader-page img{object-fit:contain;background:#1c1c1c}
