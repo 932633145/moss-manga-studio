@@ -343,6 +343,7 @@ const collabAuthWorker = (req) => {
 const collabAuthed = (req) => !!collabAuthWorker(req);
 // 超时释放：领后2小时没交试画、或6小时没新页，自动回池
 async function collabReleaseStale(tasks) {
+  if (collabControl().paused) return tasks; // 暂停期间不超时释放，保住在画任务
   const now = Date.now(); let changed = false;
   for (const t of tasks) {
     if (t.status !== 'claimed') continue;
@@ -386,10 +387,25 @@ async function saveCollabTasks(tasks) {
   try { await copyFile(file, file + '.bak'); } catch {}
 }
 
+// 主编项目开关：paused=true 时禁止新领取（在画章节可交完），超时释放也停
+function collabControl() {
+  try { return JSON.parse(readFileSync(join(COLLAB_DIR, 'control.json'), 'utf8')); } catch { return { paused: false }; }
+}
+async function setCollabControl(paused, note) {
+  await mkdir(COLLAB_DIR, { recursive: true });
+  const ctl = { paused: !!paused, note: String(note || ''), updatedAt: new Date().toISOString() };
+  const file = join(COLLAB_DIR, 'control.json');
+  const tmp = file + '.tmp-' + process.pid;
+  await writeFile(tmp, JSON.stringify(ctl, null, 2));
+  await rename(tmp, file);
+  return ctl;
+}
 async function collabSpec() {
   const project = JSON.parse(await readFile(join(ARCHIVE, 'projects', COLLAB_PROJECT, 'project.json'), 'utf8'));
   return {
     project: '凡人修仙传漫画（按原著连载）',
+    projectPaused: !!collabControl().paused,
+    pauseNotice: collabControl().paused ? '项目已由主编暂停：禁止领取新章节（claim 会被拒绝）；已领取的章节可继续画完交稿，等主编恢复后再领下一章。' : '',
     rules: [
       '先查原著本章原文再拆页：还原原著、不删减、不压缩、不改顺序，剧情细节一个不能丢，页数由剧情和对白量决定（对话章约18页、打斗章更多），一页可承载多句对白多气泡。',
       '画风排版：国漫条漫——白底、大小不一的矩形分格错落排布、细黑边框、白色间隔、线条干净、色彩明亮通透、半写实国漫人物（接近动画原画的干净上色）。禁止写实摄影感、禁止油画/厚涂、禁止暗沉电影感打光、禁止过度细节的皮肤毛孔和布料纹理。',
@@ -459,7 +475,7 @@ async function collabSpec() {
 async function collabRoute(req, res, url, path) {
   if (path === '/api/collab/tasks' && req.method === 'GET') {
     if (!collabAuthed(req)) return fail(res, 401, '需要 Bearer token');
-    return json(res, 200, { tasks: await collabTasks() });
+    return json(res, 200, { tasks: await collabTasks(), projectPaused: !!collabControl().paused });
   }
   if (path === '/api/collab/spec' && req.method === 'GET') {
     if (!collabAuthed(req)) return fail(res, 401, '需要 Bearer token');
@@ -495,6 +511,9 @@ async function collabRoute(req, res, url, path) {
       data.worker = authWorker;
     }
     if (taskHit[2] === 'claim') {
+      if (collabControl().paused && !(task.status === 'claimed' && task.worker === data.worker)) {
+        return fail(res, 403, '项目已由主编暂停，暂时不能领取新章节。已领取的章节可继续画完交稿；等主编在看板恢复连载后再来领取。');
+      }
       if (task.status === 'claimed' && task.worker !== data.worker) return fail(res, 409, `已被 ${task.worker} 领取`);
       if (task.status === 'submitted' || task.status === 'done') return fail(res, 409, '任务已提交');
       if (task.status === 'open') { task.styleApproved = false; task.feedback = ''; task.pages = []; }
@@ -587,9 +606,15 @@ async function collabRoute(req, res, url, path) {
       return json(res, 200, { ok: true, task: { id: task.id, status: task.status, received: task.pages.length, totalPages: task.totalPages } });
     }
   }
+  if (path === '/collab/control' && req.method === 'POST') {
+    const data = await body(req, 64 * 1024);
+    const ctl = await setCollabControl(!!data.paused, data.note);
+    return json(res, 200, { ok: true, ...ctl });
+  }
   // Grace 看的任务看板（走漫画站 Basic 登录，不带 token）
   if (path === '/collab' && req.method === 'GET') {
     const tasks = await collabTasks();
+    const ctl = collabControl();
     const esc = (s) => String(s || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
     const STATUS = {
       open: ['待领取', '#9fb4ff', 'rgba(120,140,255,.16)'],
@@ -940,6 +965,14 @@ async function collabRoute(req, res, url, path) {
         .chart-hour{color:var(--dim);font-size:10.5px}
         img{max-width:100%}
         .msg-body,.plan-scene,.plan-lines,.summary,.act-text{overflow-wrap:anywhere}
+        .pause-btn{margin-left:auto;border:1px solid rgba(255,200,87,.55);background:rgba(255,200,87,.12);color:#ffc857;padding:9px 18px;border-radius:999px;font-size:13.5px;font-weight:900;cursor:pointer;transition:.2s;min-height:40px}
+        .pause-btn:hover{transform:translateY(-1px);background:rgba(255,200,87,.22)}
+        .pause-btn.resume{background:linear-gradient(92deg,var(--gold),#f3d894);color:#0a0f1e;border-color:transparent;box-shadow:0 8px 24px rgba(232,196,118,.35)}
+        .pause-btn:disabled{opacity:.6;cursor:wait}
+        .live.paused{color:#ffc857}
+        .live.paused .live-dot{background:#ffc857;box-shadow:none;animation:none}
+        .paused-banner{margin-top:15px;border:1px solid rgba(255,200,87,.45);background:rgba(255,200,87,.10);color:#ffd98a;border-radius:14px;padding:12px 16px;font-size:13.5px;line-height:1.65;position:relative}
+        @media(max-width:640px){.pause-btn{margin-left:0;width:100%}}
         @media(max-width:860px){.rank-grid{grid-template-columns:minmax(0,1fr)}.cards{grid-template-columns:minmax(0,1fr)}}
         @media(max-width:640px){
           .wrap{padding:14px 10px calc(48px + env(safe-area-inset-bottom))}
@@ -992,7 +1025,8 @@ async function collabRoute(req, res, url, path) {
       <header${latestDone && latestDone.pages.length ? ` style="--hero:url('collab/img/${latestDone.id}/${latestDone.pages[0].file}')"` : ''}>
         <div class="kicker">凡人修仙传 · 协作连载</div>
         <h1>协作任务看板</h1>
-        <div class="sub"><span class="live"><span class="live-dot"></span>生产线运行中</span><span>多账号领章作画 · 主编验收配音合并 · 每 30 秒自动刷新</span></div>
+        <div class="sub"><span class="live${ctl.paused ? ' paused' : ''}"><span class="live-dot"></span>${ctl.paused ? '项目已暂停 · 禁止新领取' : '生产线运行中'}</span><span>多账号领章作画 · 主编验收配音合并 · 每 30 秒自动刷新</span><button id="pause-btn" class="pause-btn${ctl.paused ? ' resume' : ''}" onclick="togglePause(${ctl.paused ? 'false' : 'true'})">${ctl.paused ? '▶ 恢复连载' : '⏸ 暂停项目'}</button></div>
+        ${ctl.paused ? '<div class="paused-banner">⏸ 项目暂停中：画手不能领取新章节，已领取的章节可画完交稿。想继续时点「恢复连载」，画手就能接着领。</div>' : ''}
         <div class="stats">
           <div class="stat hot"><b>${counts.done}</b><span>已合并章</span></div>
           <div class="stat"><b>${counts.active}</b><span>作画 / 待验收</span></div>
@@ -1066,6 +1100,16 @@ async function collabRoute(req, res, url, path) {
           if (btn) btn.textContent = sortAsc ? '章号 ↑' : '章号 ↓';
         }
         function toggleSort(){ sortAsc = !sortAsc; sessionStorage.setItem('collab-sort', sortAsc ? 'asc' : 'desc'); applySort(); }
+        function togglePause(paused){
+          var msg = paused ? '暂停项目？画手将不能领取新章节（已领取的可画完交稿），随时可恢复。' : '恢复连载？画手可以继续领取新章节了。';
+          if (!confirm(msg)) return;
+          var btn = document.getElementById('pause-btn');
+          if (btn) { btn.disabled = true; btn.textContent = '处理中…'; }
+          fetch('collab/control', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ paused: paused }) })
+            .then(function(r){ return r.json(); })
+            .then(function(){ location.reload(); })
+            .catch(function(){ if (btn) { btn.disabled = false; btn.textContent = '操作失败，点我重试'; } });
+        }
         function readChapter(pageId, chapter, index){
           try { localStorage.setItem('manga-reader-pos:proj-ubm1kw', JSON.stringify({ pageId: pageId, chapter: chapter, index: index, at: Date.now() })); } catch (e) {}
           location.href = './#/read/proj-ubm1kw';
