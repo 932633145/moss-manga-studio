@@ -399,7 +399,7 @@ async function collabSpec() {
       negative: '禁止写实摄影、禁止真人照片感、禁止油画厚涂、禁止暗沉电影打光、禁止灰暗低饱和、禁止皮肤毛孔和过度布料纹理、禁止3D渲染感、禁止日系萌系画风、禁止多余气泡、禁止乱码文字、禁止水印',
       palette: '主色明亮：天青/湖蓝天空、青绿长袍金纹、暖白建筑、翠绿植被；夜景和室内也保持通透不压暗，阴影用浅蓝灰不用纯黑',
       panel: '每页2-4格：大格交代场景，中格人物互动，特写格表情或关键道具；格与格之间白色间隔约12px',
-      trialGate: '领任务后先提交第1页和第一页有对白的页，然后停下来轮询 GET /api/collab/tasks 看自己任务的 feedback：主编确认画风和气泡通过（styleApproved=true）后才能提交后续页面，平台会拦截未确认的后续提交。',
+      trialGate: '领任务后先提交第1页和第一页有对白的页（首个对白页即使在第3页后也可按原页号直接交，不要改页号替换无对白页），然后停下来轮询 GET /api/collab/tasks 看自己任务的 feedback：主编确认画风和气泡通过（styleApproved=true）后才能提交后续页面，平台会拦截未确认的后续提交。',
     },
     playbook: {
       note: '这是主编实际作画的完整流程（762/763章验证有效），接任务者照此一步不跳，质量才与主编一致。跳步骤是之前退稿的唯一原因。',
@@ -434,9 +434,9 @@ async function collabSpec() {
       'POST /api/collab/tasks/<id>/claim {"worker":"你的名字"} 领任务，一章只归一个人',
       'GET /api/collab/spec 拿规范包和角色表；按 refs 下载参考图',
       '查原著原文、拆页；先只画第1页试画',
-      'POST /api/collab/tasks/<id>/pages {"worker":"你的名字","page":1,"title":"页标题","speaker":"韩立","dialogue":"气泡原话","image":"data:image/webp;base64,..."} 交试画页，然后停下来轮询 GET /api/collab/tasks：只有主编把 styleApproved 设为 true 才能继续，第2页起未确认会被平台拦截；feedback 只有主编能写，接任务者不能自己确认画风',
+      'POST /api/collab/tasks/<id>/pages {"worker":"你的名字","page":1,"title":"页标题","speaker":"韩立","dialogue":"气泡原话","image":"data:image/webp;base64,..."} 交试画页（第1页+首个对白页，首个对白页在第3页后也按原页号交），然后停下来轮询 GET /api/collab/tasks：只有主编把 styleApproved 设为 true 才能继续，其他后续页未确认会被平台拦截；feedback 只有主编能写，接任务者不能自己确认画风',
       '画风确认后逐页作画提交（每页都带 worker 名字）；第1页若更换需重新确认画风',
-      '全部交完且页码连续 POST /api/collab/tasks/<id>/complete {"worker":"你的名字","totalPages":页数,"summary":"本章剧情一句话"}',
+      '领下一章规则：交完不等于能领下一章；只有本章被主编验收通过并合并进阅读模式（任务status=done）后，才能领下一章，合并前勤轮询pageFeedback处理退修。全部交完且页码连续 POST /api/collab/tasks/<id>/complete {"worker":"你的名字","totalPages":页数,"summary":"本章剧情一句话"}',
       '所有请求带请求头 Authorization: Bearer <token>',
     ],
   };
@@ -493,7 +493,10 @@ async function collabRoute(req, res, url, path) {
       if (task.status !== 'claimed') return fail(res, 409, '任务未处于作画中：先 claim 领任务，交完后不能再改页');
       if (data.worker && String(data.worker) !== task.worker) return fail(res, 409, `本章已由 ${task.worker} 领取`);
       if (!Number.isInteger(page) || page < 1 || page > 200) return fail(res, 400, 'page 必须是 1-200 的整数');
-      if (page > 2 && !task.styleApproved) return fail(res, 403, '画风未确认：先提交第1页和第一页对白页，等主编确认 styleApproved 后再交后续页');
+      const firstDialoguePage = Array.isArray(task.plan)
+        ? task.plan.find((p) => Array.isArray(p.lines) && p.lines.some((l) => String(l?.dialogue || '').trim()))?.page
+        : null;
+      if (page > 2 && page !== Number(firstDialoguePage) && !task.styleApproved) return fail(res, 403, '画风未确认：先提交第1页和第一页对白页（首个对白页即使在第3页后也可直接交，不要改页号替换），等主编确认 styleApproved 后再交后续页');
       const img = decodeDataUrl(data.image) || (() => {
         const buf = Buffer.from(String(data.image || ''), 'base64');
         return buf.length ? { buffer: buf, ext: 'webp' } : null;
@@ -575,107 +578,256 @@ async function collabRoute(req, res, url, path) {
     const tasks = await collabTasks();
     const esc = (s) => String(s || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
     const STATUS = {
-      open: ['待领取', '#8b93a7', 'rgba(139,147,167,.16)'],
-      claimed: ['作画中', '#f5b84c', 'rgba(245,184,76,.16)'],
-      submitted: ['待验收', '#4cc9f0', 'rgba(76,201,240,.16)'],
-      done: ['已合并', '#51d88a', 'rgba(81,216,138,.16)'],
+      open: ['待领取', '#9fb4ff', 'rgba(120,140,255,.16)'],
+      claimed: ['作画中', '#ffc857', 'rgba(255,200,87,.15)'],
+      submitted: ['待验收', '#4cc9f0', 'rgba(76,201,240,.15)'],
+      done: ['已合并', '#3ddc97', 'rgba(61,220,151,.14)'],
     };
     const totalPages = tasks.reduce((n, t) => n + t.pages.length, 0);
-    const cards = tasks.map((t) => {
+    const counts = { all: tasks.length, active: 0, open: 0, done: 0 };
+    for (const t of tasks) {
+      if (t.status === 'open') counts.open++;
+      else if (t.status === 'done') counts.done++;
+      else counts.active++;
+    }
+    const latestDone = tasks.filter((t) => t.status === 'done').sort((a, b) => b.chapter - a.chapter)[0];
+    const order = { submitted: 0, claimed: 1, open: 2, done: 3 };
+    const sorted = [...tasks].sort((a, b) => (order[a.status] - order[b.status]) || (a.status === 'done' ? b.chapter - a.chapter : a.chapter - b.chapter));
+    let activity = [];
+    try { activity = readFileSync(join(COLLAB_DIR, 'activity.log'), 'utf8').trim().split('\n').filter(Boolean).slice(-40).reverse(); } catch {}
+    const TAG = { '分发': '#9fb4ff', '审核': '#ffc857', '验收': '#3ddc97' };
+    const actLine = (l) => {
+      const m = l.match(/^(\d\d-\d\d \d\d:\d\d) \[([^\]]+)\] (.*)$/);
+      if (!m) return `<div class="act"><span class="act-dot"></span><span class="act-text">${esc(l)}</span></div>`;
+      const c = TAG[m[2]] || '#4cc9f0';
+      return `<div class="act"><span class="act-dot" style="background:${c};box-shadow:0 0 10px ${c}"></span><span class="act-time">${esc(m[1].slice(6))}</span><span class="act-tag" style="color:${c};border-color:${c}55;background:${c}14">${esc(m[2])}</span><span class="act-text">${esc(m[3])}</span></div>`;
+    };
+    const activityHtml = `<section class="panel activity">
+      <div class="panel-head"><span class="live-dot"></span><h3>自动化动态</h3><span class="panel-sub">分发 · 审核 · 验收 三线并行</span></div>
+      <div class="act-list">${activity.length ? activity.slice(0, 8).map(actLine).join('') : '<div class="act-text">暂无日志</div>'}</div>
+      ${activity.length > 8 ? `<details data-key="activity-more"><summary class="fold-title">展开更早的 ${activity.length - 8} 条动态</summary><div class="act-list more">${activity.slice(8).map(actLine).join('')}</div></details>` : ''}
+    </section>`;
+    const STEPS = ['领章', '拆页计划', '试画确认', '整章作画', '验收合并'];
+    const stepOf = (t) => {
+      if (t.status === 'done') return 5;
+      if (t.status === 'submitted') return 4;
+      if (t.status === 'open') return 0;
+      if (!t.plan) return 1;
+      if (!t.styleApproved) return 2;
+      return 3;
+    };
+    const cards = sorted.map((t) => {
       let [label, color, bg] = STATUS[t.status] || STATUS.open;
       if (t.status === 'claimed' && !t.styleApproved) label = t.pages.some((p) => p.page === 1) ? '试画待确认' : '待交试画页';
       if (t.status === 'claimed' && t.styleApproved) label = '画风已确认 · 作画中';
-      const target = t.totalPages || 40;
-      const pct = Math.min(100, Math.round((t.pages.length / target) * 100));
-      return `<section class="card">
+      const target = t.totalPages || (t.plan ? t.plan.length : 0) || 25;
+      const pct = t.status === 'done' ? 100 : Math.min(100, Math.round((t.pages.length / target) * 100));
+      const cat = t.status === 'open' ? 'open' : t.status === 'done' ? 'done' : 'active';
+      const step = stepOf(t);
+      const pipeline = STEPS.map((s, i) => `<span class="step ${i < step ? 'ok' : i === step && t.status !== 'open' ? 'now' : ''}"><i></i>${s}</span>`).join('<span class="step-line"></span>');
+      return `<section class="card st-${t.status}" data-cat="${cat}" data-search="${esc(t.chapter + ' ' + t.title + ' ' + (t.worker || ''))}" style="--c:${color}">
+        <div class="watermark">${t.chapter}</div>
         <div class="card-head">
-          <div>
-            <div class="chapter">第 ${t.chapter} 章</div>
+          <div class="title-box">
+            <div class="chapter">CHAPTER ${t.chapter}</div>
             <h2>《${esc(t.title)}》</h2>
           </div>
-          <span class="badge" style="color:${color};background:${bg}"><i style="background:${color}"></i>${label}</span>
+          <span class="badge" style="color:${color};background:${bg};border-color:${color}44"><i style="background:${color};box-shadow:0 0 8px ${color}"></i>${label}</span>
         </div>
-        <div class="meta">
-          <span>${t.worker ? '画手 · ' + esc(t.worker) : '还没有账号领取'}</span>
-          <span>已交 <b>${t.pages.length}</b>${t.totalPages ? ' / ' + t.totalPages : ''} 页</span><span>${t.plan ? '拆页计划 ' + t.plan.length + ' 页' + (t.planApproved ? ' · 已审' : ' · 待审') : '未交拆页计划'}</span>${(t.newCharacters || []).length ? `<span>新角色 ${t.newCharacters.map((c) => esc(c.name)).join('、')}</span>` : ''}
+        <div class="worker-row">
+          ${t.worker ? `<span class="avatar">${esc(t.worker.slice(0, 1))}</span><span class="worker-name">${esc(t.worker)}</span>` : '<span class="avatar ghost">?</span><span class="worker-name dim">等待画手领取</span>'}
+          <span class="pages-num"><b>${t.pages.length}</b> / ${target} 页</span>
         </div>
-        <div class="bar"><div class="fill" style="width:${pct}%;background:${color}"></div></div>
-        ${t.summary ? `<p class="summary">${esc(t.summary)}</p>` : ''}${t.feedback ? `<p class="summary" style="color:#f5b84c">主编反馈：${esc(t.feedback)}</p>` : ''}
-        ${(t.messages || []).length ? `<div class="chat"><div class="chat-title">主编与画手交流记录</div>${t.messages.map((m) => `<div class="msg ${m.from === '主编' ? 'editor' : 'worker'}"><div class="msg-head">${esc(m.from)}<span>${esc(String(m.at || '').replace('T', ' ').slice(5, 16))}</span></div><div class="msg-body">${esc(m.text)}</div></div>`).join('')}</div>` : ''}
-        ${t.pages.length ? `<div class="grid">${t.pages.map((p) => `<figure onclick="zoom(this)">
+        <div class="bar"><div class="fill" style="width:${pct}%"></div><span class="pct">${pct}%</span></div>
+        <div class="pipeline">${pipeline}</div>
+        <div class="chips">
+          <span class="chip">${t.plan ? '拆页计划 ' + t.plan.length + ' 页' + (t.planApproved ? ' · 已审 ✓' : ' · 待审') : '未交拆页计划'}</span>
+          ${t.styleApproved ? '<span class="chip ok">画风已确认 ✓</span>' : ''}
+          ${(t.newCharacters || []).length ? `<span class="chip gold">新角色 · ${t.newCharacters.map((c) => esc(c.name)).join('、')}</span>` : ''}
+          ${(t.messages || []).length ? `<span class="chip">${t.messages.length} 条交流</span>` : ''}
+        </div>
+        ${t.summary ? `<p class="summary">${esc(t.summary)}</p>` : ''}${t.feedback ? `<p class="summary feedback">主编反馈：${esc(t.feedback)}</p>` : ''}
+        ${(t.messages || []).length ? `<details class="fold" data-key="chat-${t.id}"><summary class="fold-title">主编与画手交流记录（${t.messages.length} 条）</summary><div class="chat">${t.messages.map((m) => `<div class="msg ${m.from === '主编' ? 'editor' : 'worker'}"><div class="msg-head">${esc(m.from)}<span>${esc(String(m.at || '').replace('T', ' ').slice(5, 16))}</span></div><div class="msg-body">${esc(m.text)}</div></div>`).join('')}</div></details>` : ''}
+        ${t.pages.length ? `<details class="fold" data-key="pages-${t.id}"><summary class="fold-title">交付画面（${t.pages.length} 页）· 点击放大</summary><div class="grid">${t.pages.map((p) => `<figure onclick="zoom(this)">
             <img loading="lazy" src="collab/img/${t.id}/${p.file}" alt="">
             <figcaption><span class="pno">p${p.page}</span> ${esc(p.title)}${p.dialogue ? `<br><span class="line">${esc(p.speaker)}：${esc(p.dialogue)}</span>` : ''}</figcaption>
-          </figure>`).join('')}</div>`
-        : `<div class="empty">${t.status === 'open' ? '把接任务说明发给其他账号，领走这一章' : '画手作画中，交页后这里实时显示'}</div>`}
+          </figure>`).join('')}</div></details>`
+        : `<div class="empty">${t.status === 'open' ? '✦ 把接任务说明发给其他账号，领走这一章' : '画手作画中，交页后这里实时显示'}</div>`}
       </section>`;
     }).join('');
     const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
-      <meta http-equiv="refresh" content="30">
       <title>协作任务看板 · 凡人修仙传</title>
       <style>
         *{box-sizing:border-box;margin:0}
-        body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;background:#0d0f14;color:#e8eaf0;min-height:100vh}
-        .wrap{max-width:1080px;margin:0 auto;padding:28px 18px 60px}
-        header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:22px}
-        .kicker{color:#e63946;font-size:13px;font-weight:700;letter-spacing:.35em}
-        h1{font-size:30px;margin-top:6px}
-        .sub{color:#8b93a7;font-size:14px;margin-top:6px}
-        .stats{display:flex;gap:10px}
-        .stat{background:#161a23;border:1px solid #232836;border-radius:14px;padding:10px 18px;text-align:center}
-        .stat b{font-size:22px;display:block}
-        .stat span{color:#8b93a7;font-size:12px}
-        .back{color:#8b93a7;text-decoration:none;font-size:14px}
+        :root{--gold:#e8c476;--teal:#39d5c0;--ink:#070a12;--text:#edf1fa;--dim:#93a0ba;--line:rgba(150,170,220,.16)}
+        body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;background:var(--ink);color:var(--text);min-height:100vh;overflow-x:hidden}
+        .bg{position:fixed;inset:0;z-index:-2;background:radial-gradient(900px 520px at 12% -8%,rgba(57,213,192,.20),transparent 60%),radial-gradient(820px 500px at 92% 0%,rgba(232,196,118,.16),transparent 60%),radial-gradient(1000px 700px at 50% 115%,rgba(90,110,255,.18),transparent 62%),linear-gradient(180deg,#0a0f1e,#070a12 55%,#05070d)}
+        .bg::after{content:'';position:absolute;inset:0;background-image:radial-gradient(rgba(255,255,255,.55) 1px,transparent 1.4px);background-size:130px 130px;opacity:.10}
+        .aurora{position:fixed;inset:-40% -20%;z-index:-1;background:conic-gradient(from 120deg at 50% 50%,transparent 0deg,rgba(57,213,192,.07) 60deg,transparent 130deg,rgba(232,196,118,.06) 210deg,transparent 300deg);animation:spin 46s linear infinite;pointer-events:none}
+        @keyframes spin{to{transform:rotate(360deg)}}
+        .wrap{max-width:1180px;margin:0 auto;padding:30px 18px 64px}
+        header{position:relative;border:1px solid var(--line);border-radius:26px;padding:30px 30px 24px;background:linear-gradient(135deg,rgba(22,32,56,.82),rgba(10,16,30,.72));backdrop-filter:blur(14px);box-shadow:0 24px 60px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.08);overflow:hidden}
+        header::before{content:'凡人修仙传';position:absolute;right:26px;top:22px;font-size:44px;font-weight:900;letter-spacing:.18em;color:transparent;-webkit-text-stroke:1px rgba(232,196,118,.22);pointer-events:none}
+        .kicker{color:var(--gold);font-size:12px;font-weight:800;letter-spacing:.5em}
+        h1{font-size:38px;margin-top:8px;font-weight:900;background:linear-gradient(92deg,#fff 10%,var(--gold) 48%,var(--teal) 92%);-webkit-background-clip:text;background-clip:text;color:transparent}
+        .sub{color:var(--dim);font-size:14px;margin-top:8px;display:flex;gap:14px;flex-wrap:wrap;align-items:center}
+        .live{display:inline-flex;align-items:center;gap:7px;color:var(--teal);font-weight:700}
+        .live-dot{width:9px;height:9px;border-radius:50%;background:var(--teal);box-shadow:0 0 0 0 rgba(57,213,192,.55);animation:pulse 1.8s infinite;display:inline-block}
+        @keyframes pulse{70%{box-shadow:0 0 0 9px rgba(57,213,192,0)}100%{box-shadow:0 0 0 0 rgba(57,213,192,0)}}
+        .stats{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-top:22px;position:relative}
+        .stat{background:rgba(255,255,255,.045);border:1px solid var(--line);border-radius:16px;padding:14px 10px;text-align:center}
+        .stat b{font-size:26px;display:block;background:linear-gradient(180deg,#fff,#b9c6e4);-webkit-background-clip:text;background-clip:text;color:transparent}
+        .stat.hot b{background:linear-gradient(180deg,#ffe9b0,var(--gold));-webkit-background-clip:text;background-clip:text}
+        .stat span{color:var(--dim);font-size:12px;letter-spacing:.12em}
+        .toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:20px 0 16px}
+        .tab{border:1px solid var(--line);background:rgba(16,24,42,.72);color:var(--dim);padding:9px 18px;border-radius:999px;font-size:14px;font-weight:700;cursor:pointer;transition:.2s}
+        .tab:hover{color:#fff;border-color:rgba(232,196,118,.5)}
+        .tab.on{color:#0a0f1e;background:linear-gradient(92deg,var(--gold),#f3d894);border-color:transparent;box-shadow:0 8px 24px rgba(232,196,118,.28)}
+        .tab em{font-style:normal;opacity:.75;margin-left:5px}
+        .search{margin-left:auto;background:rgba(16,24,42,.72);border:1px solid var(--line);border-radius:999px;color:var(--text);padding:10px 18px;font-size:14px;outline:none;width:210px}
+        .search:focus{border-color:var(--teal)}
+        .back{color:var(--dim);text-decoration:none;font-size:14px;border:1px solid var(--line);padding:9px 16px;border-radius:999px;background:rgba(16,24,42,.72)}
         .back:hover{color:#fff}
-        .card{background:#161a23;border:1px solid #232836;border-radius:20px;padding:22px;margin-bottom:18px}
-        .card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
-        .chapter{color:#8b93a7;font-size:13px;letter-spacing:.2em}
-        h2{font-size:24px;margin-top:4px}
-        .badge{display:inline-flex;align-items:center;gap:7px;padding:6px 14px;border-radius:999px;font-size:13px;font-weight:600;white-space:nowrap}
+        .panel{border:1px solid var(--line);border-radius:22px;padding:20px 22px;margin-bottom:18px;background:linear-gradient(160deg,rgba(20,30,52,.78),rgba(10,16,30,.78));backdrop-filter:blur(12px)}
+        .panel-head{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+        .panel-head h3{font-size:16px;letter-spacing:.14em}
+        .panel-sub{color:var(--dim);font-size:12px;margin-left:auto}
+        .act{display:flex;gap:10px;align-items:baseline;padding:6px 0;border-bottom:1px dashed rgba(150,170,220,.10);font-size:13.5px;line-height:1.55}
+        .act:last-child{border-bottom:none}
+        .act-dot{width:7px;height:7px;border-radius:50%;flex:none;position:relative;top:-1px}
+        .act-time{color:var(--dim);font-variant-numeric:tabular-nums;flex:none}
+        .act-tag{flex:none;font-size:11px;font-weight:800;border:1px solid;border-radius:6px;padding:1px 7px}
+        .act-text{color:#c9d3ea;word-break:break-word}
+        .cards{display:grid;grid-template-columns:1fr 1fr;gap:18px;align-items:start}
+        .card{position:relative;overflow:hidden;border:1px solid var(--line);border-radius:22px;padding:22px;background:linear-gradient(160deg,rgba(22,32,56,.80),rgba(9,14,26,.86));backdrop-filter:blur(12px);box-shadow:0 18px 44px rgba(0,0,0,.38);transition:transform .25s,border-color .25s}
+        .card:hover{transform:translateY(-3px);border-color:rgba(232,196,118,.42)}
+        .card::before{content:'';position:absolute;left:0;right:0;top:0;height:3px;background:linear-gradient(90deg,transparent,var(--c),transparent)}
+        .card.st-claimed,.card.st-submitted{box-shadow:0 18px 44px rgba(0,0,0,.38),0 0 34px -8px var(--c)}
+        .watermark{position:absolute;right:10px;top:6px;font-size:86px;font-weight:900;color:rgba(255,255,255,.045);pointer-events:none;line-height:1}
+        .card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;position:relative}
+        .chapter{color:var(--gold);font-size:11px;font-weight:800;letter-spacing:.34em}
+        h2{font-size:25px;margin-top:5px;font-weight:900}
+        .badge{display:inline-flex;align-items:center;gap:7px;padding:6px 13px;border-radius:999px;font-size:12.5px;font-weight:800;white-space:nowrap;border:1px solid}
         .badge i{width:8px;height:8px;border-radius:50%}
-        .meta{display:flex;justify-content:space-between;gap:12px;color:#8b93a7;font-size:14px;margin:14px 0 8px;flex-wrap:wrap}
-        .meta b{color:#fff}
-        .bar{height:8px;background:#232836;border-radius:999px;overflow:hidden}
-        .fill{height:100%;border-radius:999px;transition:width .5s}
-        .summary{color:#c6cbda;font-size:14px;line-height:1.7;margin-top:14px}
-        .chat{margin-top:16px;background:#10131b;border:1px solid #232836;border-radius:14px;padding:14px}
-        .chat-title{color:#8b93a7;font-size:12px;letter-spacing:.2em;margin-bottom:10px}
-        .msg{max-width:88%;padding:9px 12px;border-radius:14px;margin:8px 0;font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-word}
-        .msg.editor{background:rgba(76,201,240,.14);margin-right:auto;border-bottom-left-radius:4px}
-        .msg.worker{background:rgba(81,216,138,.14);margin-left:auto;border-bottom-right-radius:4px}
-        .msg-head{font-size:12px;color:#8b93a7;margin-bottom:3px}
-        .msg-head span{margin-left:8px;opacity:.7}
-        .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:14px;margin-top:18px}
-        figure{background:#0d0f14;border:1px solid #232836;border-radius:14px;overflow:hidden;cursor:zoom-in}
+        .worker-row{display:flex;align-items:center;gap:10px;margin:16px 0 12px}
+        .avatar{width:34px;height:34px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-weight:900;color:#0a0f1e;background:linear-gradient(135deg,var(--gold),var(--teal));box-shadow:0 6px 18px rgba(57,213,192,.30)}
+        .avatar.ghost{background:rgba(255,255,255,.08);color:var(--dim);box-shadow:none;border:1px dashed var(--line)}
+        .worker-name{font-weight:800}
+        .worker-name.dim{color:var(--dim);font-weight:600}
+        .pages-num{margin-left:auto;color:var(--dim);font-size:13px}
+        .pages-num b{color:#fff;font-size:17px}
+        .bar{position:relative;height:10px;background:rgba(255,255,255,.07);border-radius:999px;overflow:hidden}
+        .fill{height:100%;border-radius:999px;background:linear-gradient(90deg,var(--teal),var(--gold));background-size:200% 100%;animation:flow 2.6s linear infinite;transition:width .6s}
+        @keyframes flow{to{background-position:-200% 0}}
+        .pct{position:absolute;right:8px;top:50%;transform:translateY(-50%);font-size:9px;font-weight:900;color:#c9d3ea;text-shadow:0 1px 3px rgba(0,0,0,.8)}
+        .pipeline{display:flex;align-items:center;gap:6px;margin:16px 0 4px;flex-wrap:wrap}
+        .step{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:#5f6c88;font-weight:700}
+        .step i{width:8px;height:8px;border-radius:50%;background:rgba(255,255,255,.14);display:inline-block}
+        .step.ok{color:var(--teal)} .step.ok i{background:var(--teal);box-shadow:0 0 8px var(--teal)}
+        .step.now{color:var(--gold)} .step.now i{background:var(--gold);box-shadow:0 0 10px var(--gold);animation:pulse 1.8s infinite}
+        .step-line{flex:1;min-width:8px;height:1px;background:linear-gradient(90deg,rgba(150,170,220,.05),rgba(150,170,220,.35),rgba(150,170,220,.05))}
+        .chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:13px}
+        .chip{font-size:12px;color:#c9d3ea;border:1px solid var(--line);background:rgba(255,255,255,.04);padding:4px 11px;border-radius:999px}
+        .chip.ok{color:var(--teal);border-color:rgba(57,213,192,.4)}
+        .chip.gold{color:var(--gold);border-color:rgba(232,196,118,.45)}
+        .summary{color:#c9d3ea;font-size:13.5px;line-height:1.7;margin-top:13px}
+        .summary.feedback{color:#ffc857;background:rgba(255,200,87,.08);border:1px solid rgba(255,200,87,.25);border-radius:12px;padding:10px 13px}
+        .fold{margin-top:14px}
+        .fold-title{display:block;color:#c9d3ea;font-size:13px;font-weight:700;letter-spacing:.08em;cursor:pointer;list-style:none;padding:11px 15px;background:rgba(255,255,255,.035);border:1px solid var(--line);border-radius:14px;transition:.2s}
+        .fold-title::-webkit-details-marker{display:none}
+        .fold-title::before{content:'▸ ';color:var(--gold)}
+        .fold-title:hover{border-color:rgba(232,196,118,.45);color:#fff}
+        details[open]>.fold-title::before{content:'▾ '}
+        .chat{margin-top:10px;background:rgba(5,8,15,.55);border:1px solid var(--line);border-radius:14px;padding:14px;max-height:420px;overflow:auto}
+        .msg{max-width:88%;padding:9px 13px;border-radius:15px;margin:8px 0;font-size:13.5px;line-height:1.65;white-space:pre-wrap;word-break:break-word}
+        .msg.editor{background:rgba(76,201,240,.13);border:1px solid rgba(76,201,240,.22);margin-right:auto;border-bottom-left-radius:4px}
+        .msg.worker{background:rgba(61,220,151,.12);border:1px solid rgba(61,220,151,.22);margin-left:auto;border-bottom-right-radius:4px}
+        .msg-head{font-size:11.5px;color:var(--dim);margin-bottom:3px;font-weight:700}
+        .msg-head span{margin-left:8px;opacity:.7;font-weight:400}
+        .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(118px,1fr));gap:11px;margin-top:12px}
+        figure{background:rgba(5,8,15,.6);border:1px solid var(--line);border-radius:14px;overflow:hidden;cursor:zoom-in;transition:.2s}
+        figure:hover{transform:translateY(-2px);border-color:rgba(232,196,118,.5)}
         figure img{width:100%;aspect-ratio:3/5;object-fit:cover;display:block}
-        figcaption{font-size:12px;color:#c6cbda;line-height:1.6;padding:8px 10px}
-        .pno{color:#e63946;font-weight:700}
-        .line{color:#8b93a7}
-        .empty{border:1.5px dashed #2b3145;border-radius:14px;color:#69718a;text-align:center;padding:34px 16px;margin-top:18px;font-size:14px}
-        #zoom{position:fixed;inset:0;background:rgba(0,0,0,.92);display:none;align-items:center;justify-content:center;z-index:50;cursor:zoom-out;padding:18px}
-        #zoom img{max-width:min(560px,100%);max-height:100%;border-radius:10px}
-        footer{color:#69718a;font-size:12px;text-align:center;margin-top:8px}
-        @media(max-width:640px){h1{font-size:24px}.grid{grid-template-columns:repeat(auto-fill,minmax(118px,1fr))}.card{padding:16px}}
-      </style></head><body><div class="wrap">
+        figcaption{font-size:11.5px;color:#c9d3ea;line-height:1.55;padding:7px 9px}
+        .pno{color:var(--gold);font-weight:900}
+        .line{color:var(--dim)}
+        .empty{border:1.5px dashed rgba(150,170,220,.30);border-radius:14px;color:var(--dim);text-align:center;padding:26px 16px;margin-top:15px;font-size:13.5px;background:rgba(255,255,255,.02)}
+        .none{display:none;text-align:center;color:var(--dim);padding:50px 0;font-size:15px}
+        #zoom{position:fixed;inset:0;background:rgba(2,4,9,.94);display:none;align-items:center;justify-content:center;z-index:50;cursor:zoom-out;padding:18px;backdrop-filter:blur(6px)}
+        #zoom img{max-width:min(560px,100%);max-height:100%;border-radius:14px;box-shadow:0 30px 80px rgba(0,0,0,.7)}
+        footer{color:#5f6c88;font-size:12px;text-align:center;margin-top:26px;letter-spacing:.1em}
+        @media(max-width:860px){.cards{grid-template-columns:1fr}.stats{grid-template-columns:repeat(3,1fr)}header::before{display:none}}
+        @media(max-width:560px){h1{font-size:29px}header{padding:22px 18px}.wrap{padding:16px 12px 48px}.card{padding:17px}.stats{grid-template-columns:repeat(2,1fr)}.stat:last-child{grid-column:span 2}.search{margin-left:0;width:100%}.act{flex-wrap:wrap}.grid{grid-template-columns:repeat(auto-fill,minmax(102px,1fr))}}
+      </style></head><body>
+      <div class="bg"></div><div class="aurora"></div>
+      <div class="wrap" id="board">
       <header>
-        <div>
-          <div class="kicker">凡人修仙传 · 协作连载</div>
-          <h1>协作任务看板</h1>
-          <div class="sub">其他账号领章作画，这里实时看进度 · 每 30 秒自动刷新</div>
-        </div>
+        <div class="kicker">凡人修仙传 · 协作连载</div>
+        <h1>协作任务看板</h1>
+        <div class="sub"><span class="live"><span class="live-dot"></span>生产线运行中</span><span>多账号领章作画 · 主编验收配音合并 · 每 30 秒自动刷新</span></div>
         <div class="stats">
-          <div class="stat"><b>${tasks.length}</b><span>任务章</span></div>
-          <div class="stat"><b>${tasks.filter((t) => t.status !== 'open').length}</b><span>已领取</span></div>
+          <div class="stat hot"><b>${counts.done}</b><span>已合并章</span></div>
+          <div class="stat"><b>${counts.active}</b><span>作画 / 待验收</span></div>
+          <div class="stat"><b>${counts.open}</b><span>待领取</span></div>
           <div class="stat"><b>${totalPages}</b><span>已交页数</span></div>
+          <div class="stat"><b>${latestDone ? '第' + latestDone.chapter + '章' : '—'}</b><span>最新合并</span></div>
         </div>
       </header>
-      <p style="margin-bottom:18px"><a class="back" href="./">← 返回漫画工作室</a></p>
-      ${cards}
-      <footer>交稿后由主编验收、配音并合并进阅读模式</footer>
+      <div class="toolbar">
+        <a class="back" href="./">← 漫画工作室</a>
+        <button class="tab on" data-filter="all">全部<em>${counts.all}</em></button>
+        <button class="tab" data-filter="active">进行中<em>${counts.active}</em></button>
+        <button class="tab" data-filter="open">待领取<em>${counts.open}</em></button>
+        <button class="tab" data-filter="done">已合并<em>${counts.done}</em></button>
+        <input class="search" id="search" type="search" placeholder="搜章号 / 标题 / 画手">
+      </div>
+      ${activityHtml}
+      <main class="cards">${cards}</main>
+      <div class="none" id="none">没有符合条件的任务</div>
+      <footer>交稿后由主编验收、配音并合并进阅读模式 · 韩立云皓 0.9 固定音色</footer>
       </div>
       <div id="zoom" onclick="this.style.display='none'"><img alt=""></div>
       <script>
-        function zoom(fig){var z=document.getElementById('zoom');z.querySelector('img').src=fig.querySelector('img').src;z.style.display='flex';}
+        var curFilter = sessionStorage.getItem('collab-filter') || 'all';
+        function applyFilter(){
+          var q = (document.getElementById('search').value || '').trim();
+          var shown = 0;
+          document.querySelectorAll('.card').forEach(function(c){
+            var ok = (curFilter === 'all' || c.dataset.cat === curFilter) && (!q || c.dataset.search.indexOf(q) >= 0);
+            c.style.display = ok ? '' : 'none';
+            if (ok) shown++;
+          });
+          document.getElementById('none').style.display = shown ? 'none' : 'block';
+          document.querySelectorAll('.tab').forEach(function(b){ b.classList.toggle('on', b.dataset.filter === curFilter); });
+        }
+        function bind(){
+          document.querySelectorAll('.tab').forEach(function(b){
+            b.onclick = function(){ curFilter = b.dataset.filter; sessionStorage.setItem('collab-filter', curFilter); applyFilter(); };
+          });
+          var s = document.getElementById('search');
+          s.oninput = applyFilter;
+          applyFilter();
+        }
+        function zoom(fig){ var z = document.getElementById('zoom'); z.querySelector('img').src = fig.querySelector('img').src; z.style.display = 'flex'; }
+        bind();
+        setInterval(function(){
+          if (document.getElementById('zoom').style.display === 'flex') return;
+          fetch(location.href, { cache: 'no-store' }).then(function(r){ return r.text(); }).then(function(html){
+            var doc = new DOMParser().parseFromString(html, 'text/html');
+            var fresh = doc.getElementById('board');
+            if (!fresh) return;
+            var openKeys = {};
+            document.querySelectorAll('details[open][data-key]').forEach(function(d){ openKeys[d.dataset.key] = 1; });
+            var q = document.getElementById('search').value;
+            var y = window.scrollY;
+            document.getElementById('board').innerHTML = fresh.innerHTML;
+            document.querySelectorAll('details[data-key]').forEach(function(d){ if (openKeys[d.dataset.key]) d.open = true; });
+            document.getElementById('search').value = q;
+            bind();
+            window.scrollTo(0, y);
+          }).catch(function(){});
+        }, 30000);
       </script>
       </body></html>`;
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
