@@ -658,6 +658,7 @@ async function collabRoute(req, res, url, path) {
       const pipeline = STEPS.map((s, i) => `<span class="step ${i < step ? 'ok' : i === step && t.status !== 'open' ? 'now' : ''}"><i></i>${s}</span>`).join('<span class="step-line"></span>');
       return `<section class="card st-${t.status}" data-cat="${cat}" data-search="${esc(t.chapter + ' ' + t.title + ' ' + (t.worker || ''))}" style="--c:${color}">
         <div class="watermark">${t.chapter}</div>
+        ${t.status === 'done' ? '<span class="seal">已合并</span>' : ''}${t.status === 'submitted' ? '<span class="ribbon">待验收</span>' : ''}
         <div class="card-head">
           <div class="title-box">
             <div class="chapter">CHAPTER ${t.chapter}</div>
@@ -712,7 +713,7 @@ async function collabRoute(req, res, url, path) {
         .live-dot{width:9px;height:9px;border-radius:50%;background:var(--teal);box-shadow:0 0 0 0 rgba(57,213,192,.55);animation:pulse 1.8s infinite;display:inline-block}
         @keyframes pulse{70%{box-shadow:0 0 0 9px rgba(57,213,192,0)}100%{box-shadow:0 0 0 0 rgba(57,213,192,0)}}
         .stats{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-top:22px;position:relative}
-        .stat{background:rgba(255,255,255,.045);border:1px solid var(--line);border-radius:16px;padding:14px 10px;text-align:center}
+        .stat{background:rgba(10,16,30,.72);backdrop-filter:blur(8px);border:1px solid var(--line);border-radius:16px;padding:14px 10px;text-align:center}
         .stat b{font-size:26px;display:block;background:linear-gradient(180deg,#fff,#b9c6e4);-webkit-background-clip:text;background-clip:text;color:transparent}
         .stat.hot b{background:linear-gradient(180deg,#ffe9b0,var(--gold));-webkit-background-clip:text;background-clip:text}
         .stat span{color:var(--dim);font-size:12px;letter-spacing:.12em}
@@ -818,13 +819,34 @@ async function collabRoute(req, res, url, path) {
         .refresh-tip{color:#5f6c88;font-size:12px;margin-left:auto;font-variant-numeric:tabular-nums}
         .search{margin-left:0}
         .card.st-done .pipeline,.card.st-done .summary.feedback{display:none}
+        header{background-image:linear-gradient(100deg,rgba(8,12,24,.97) 34%,rgba(8,12,24,.82) 66%,rgba(8,12,24,.62)),var(--hero);background-size:cover;background-position:center 18%}
+        header::after{content:'';position:absolute;inset:0;background:linear-gradient(115deg,transparent 30%,rgba(255,255,255,.09) 48%,transparent 62%);background-size:250% 100%;animation:sweep 7s ease-in-out infinite;pointer-events:none}
+        @keyframes sweep{0%{background-position:120% 0}55%,100%{background-position:-120% 0}}
+        h1,h2{font-family:"Songti SC","STSong","Noto Serif SC","SimSun",serif}
+        .toolbar{position:sticky;top:10px;z-index:30;background:rgba(8,12,24,.78);backdrop-filter:blur(16px);border:1px solid var(--line);border-radius:20px;padding:11px 13px;box-shadow:0 16px 40px rgba(0,0,0,.42)}
+        .search{flex:1;min-width:150px}
+        .seal{position:absolute;right:16px;bottom:14px;width:52px;height:52px;border:2px solid rgba(232,196,118,.75);border-radius:9px;color:var(--gold);font-family:"Songti SC","STSong",serif;font-weight:900;font-size:13px;display:flex;align-items:center;justify-content:center;transform:rotate(-9deg);opacity:.85;letter-spacing:.08em;background:rgba(232,196,118,.06);pointer-events:none}
+        .ribbon{position:absolute;left:-34px;top:18px;transform:rotate(-38deg);background:linear-gradient(90deg,#0ea5c6,#4cc9f0);color:#04222e;font-size:12px;font-weight:900;letter-spacing:.3em;padding:5px 42px;box-shadow:0 8px 22px rgba(76,201,240,.45);animation:ribbonPulse 1.6s ease-in-out infinite;z-index:2}
+        @keyframes ribbonPulse{50%{filter:brightness(1.25)}}
+        .card.st-open{border-style:dashed}
+        .card.st-claimed{border-color:rgba(255,200,87,.38)}
+        .rank-item:first-child{border-color:rgba(232,196,118,.55);background:linear-gradient(135deg,rgba(232,196,118,.14),rgba(255,255,255,.03));box-shadow:0 10px 30px rgba(232,196,118,.14)}
+        .js-reveal .card,.js-reveal .panel{opacity:0;transform:translateY(18px);transition:opacity .55s ease,transform .55s ease,border-color .25s}
+        .js-reveal .card.in,.js-reveal .panel.in{opacity:1;transform:none}
+        .js-reveal .card.in:hover{transform:translateY(-3px)}
+        ::-webkit-scrollbar{width:10px;height:10px}
+        ::-webkit-scrollbar-track{background:#070a12}
+        ::-webkit-scrollbar-thumb{background:linear-gradient(180deg,rgba(57,213,192,.55),rgba(232,196,118,.55));border-radius:99px;border:2px solid #070a12}
+        ::selection{background:rgba(232,196,118,.35)}
+        footer::before{content:'✦ ';color:var(--gold)}footer::after{content:' ✦';color:var(--gold)}
+        @media(max-width:560px){.seal{width:44px;height:44px;font-size:11px;right:10px;bottom:10px}.toolbar{top:6px}}
         @media(max-width:860px){.rank-grid{grid-template-columns:1fr}}
         @media(max-width:860px){.cards{grid-template-columns:1fr}.stats{grid-template-columns:repeat(3,1fr)}header::before{display:none}}
         @media(max-width:560px){h1{font-size:29px}header{padding:22px 18px}.wrap{padding:16px 12px 48px}.card{padding:17px}.stats{grid-template-columns:repeat(2,1fr)}.stat:last-child{grid-column:span 2}.search{margin-left:0;width:100%}.act{flex-wrap:wrap}.grid{grid-template-columns:repeat(auto-fill,minmax(102px,1fr))}}
       </style></head><body>
       <div class="bg"></div><div class="aurora"></div>
       <div class="wrap" id="board">
-      <header>
+      <header${latestDone && latestDone.pages.length ? ` style="--hero:url('collab/img/${latestDone.id}/${latestDone.pages[0].file}')"` : ''}>
         <div class="kicker">凡人修仙传 · 协作连载</div>
         <h1>协作任务看板</h1>
         <div class="sub"><span class="live"><span class="live-dot"></span>生产线运行中</span><span>多账号领章作画 · 主编验收配音合并 · 每 30 秒自动刷新</span></div>
@@ -871,6 +893,9 @@ async function collabRoute(req, res, url, path) {
           var s = document.getElementById('search');
           s.oninput = applyFilter;
           applyFilter();
+          document.body.classList.add('js-reveal');
+          var io = new IntersectionObserver(function(es){ es.forEach(function(e){ if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); } }); }, { threshold: 0.04 });
+          document.querySelectorAll('.card,.panel').forEach(function(el){ io.observe(el); });
         }
         function zoomImg(img){ var z = document.getElementById('zoom'); z.querySelector('img').src = img.src; z.style.display = 'flex'; }
         var countdown = 30;
