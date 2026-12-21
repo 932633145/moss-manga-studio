@@ -8,7 +8,7 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync, watch } from 'node:fs';
-import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import { EventEmitter } from 'node:events';
 
@@ -360,17 +360,31 @@ async function collabReleaseStale(tasks) {
 async function collabTasks() {
   await mkdir(COLLAB_DIR, { recursive: true });
   const file = join(COLLAB_DIR, 'tasks.json');
-  try { return JSON.parse(await readFile(file, 'utf8')); } catch {
-    const seed = [
-      { id: 'ch762', chapter: 762, title: '敌谋', status: 'open', worker: '', pages: [], summary: '' },
-      { id: 'ch763', chapter: 763, title: '暗手', status: 'open', worker: '', pages: [], summary: '' },
-      { id: 'ch764', chapter: 764, title: '边界之战（一）', status: 'open', worker: '', pages: [], summary: '' },
-    ];
-    await writeFile(file, JSON.stringify(seed, null, 2));
-    return seed;
+  // 只有文件真的不存在才播种子；解析失败绝不覆盖（并发写截断时重试，再退到备份）
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try { return JSON.parse(await readFile(file, 'utf8')); } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        const seed = [
+          { id: 'ch762', chapter: 762, title: '敌谋', status: 'open', worker: '', pages: [], summary: '' },
+          { id: 'ch763', chapter: 763, title: '暗手', status: 'open', worker: '', pages: [], summary: '' },
+          { id: 'ch764', chapter: 764, title: '边界之战（一）', status: 'open', worker: '', pages: [], summary: '' },
+        ];
+        await saveCollabTasks(seed);
+        return seed;
+      }
+      await new Promise((r) => setTimeout(r, 120));
+    }
   }
+  return JSON.parse(await readFile(join(COLLAB_DIR, 'tasks.json.bak'), 'utf8'));
 }
-const saveCollabTasks = (tasks) => writeFile(join(COLLAB_DIR, 'tasks.json'), JSON.stringify(tasks, null, 2));
+let collabSaveSeq = 0;
+async function saveCollabTasks(tasks) {
+  const file = join(COLLAB_DIR, 'tasks.json');
+  const tmp = file + '.tmp-' + process.pid + '-' + (++collabSaveSeq);
+  await writeFile(tmp, JSON.stringify(tasks, null, 2));
+  await rename(tmp, file); // 原子替换，读者永远看到完整文件
+  try { await copyFile(file, file + '.bak'); } catch {}
+}
 
 async function collabSpec() {
   const project = JSON.parse(await readFile(join(ARCHIVE, 'projects', COLLAB_PROJECT, 'project.json'), 'utf8'));
