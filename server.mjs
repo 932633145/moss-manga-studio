@@ -616,6 +616,37 @@ async function collabRoute(req, res, url, path) {
       if (!t.styleApproved) return 2;
       return 3;
     };
+    const workerStats = {};
+    for (const t of tasks) {
+      if (!t.worker) continue;
+      const w = workerStats[t.worker] || (workerStats[t.worker] = { name: t.worker, done: 0, pages: 0, current: null });
+      w.pages += t.pages.length;
+      if (t.status === 'done') w.done++;
+      else w.current = t;
+    }
+    const rank = Object.values(workerStats).sort((a, b) => b.done - a.done || b.pages - a.pages);
+    const maxDone = Math.max(1, ...rank.map((w) => w.done));
+    const MEDAL = ['🥇', '🥈', '🥉'];
+    const rankHtml = rank.length ? `<section class="panel rank">
+      <div class="panel-head"><span class="live-dot"></span><h3>画手战绩</h3><span class="panel-sub">按已合并章数排名</span></div>
+      <div class="rank-grid">${rank.map((w, i) => `<div class="rank-item">
+        <span class="avatar">${esc(w.name.slice(0, 1))}</span>
+        <div class="rank-main"><div class="rank-name">${MEDAL[i] || ''} ${esc(w.name)}<span>${w.current ? '正在画第' + w.current.chapter + '章《' + esc(w.current.title) + '》' : '暂无在画章节'}</span></div>
+        <div class="rank-bar"><div style="width:${Math.round((w.done / maxDone) * 100)}%"></div></div></div>
+        <div class="rank-num"><b>${w.done}</b> 章<span>${w.pages} 页</span></div>
+      </div>`).join('')}</div>
+    </section>` : '';
+    const relTime = (iso) => {
+      if (!iso) return '';
+      const ms = Date.now() - new Date(iso).getTime();
+      if (!(ms >= 0)) return '';
+      const m = Math.floor(ms / 60000);
+      if (m < 1) return '刚刚';
+      if (m < 60) return m + ' 分钟前';
+      const h = Math.floor(m / 60);
+      if (h < 24) return h + ' 小时前';
+      return Math.floor(h / 24) + ' 天前';
+    };
     const cards = sorted.map((t) => {
       let [label, color, bg] = STATUS[t.status] || STATUS.open;
       if (t.status === 'claimed' && !t.styleApproved) label = t.pages.some((p) => p.page === 1) ? '试画待确认' : '待交试画页';
@@ -640,14 +671,19 @@ async function collabRoute(req, res, url, path) {
         </div>
         <div class="bar"><div class="fill" style="width:${pct}%"></div><span class="pct">${pct}%</span></div>
         <div class="pipeline">${pipeline}</div>
+        ${t.pages.length ? `<div class="cover-strip">${t.pages.slice(0, 5).map((p) => `<img loading="lazy" src="collab/img/${t.id}/${p.file}" alt="" onclick="zoomImg(this)">`).join('')}${t.pages.length > 5 ? `<span class="cover-more">+${t.pages.length - 5} 页</span>` : ''}</div>` : ''}
         <div class="chips">
           <span class="chip">${t.plan ? '拆页计划 ' + t.plan.length + ' 页' + (t.planApproved ? ' · 已审 ✓' : ' · 待审') : '未交拆页计划'}</span>
           ${t.styleApproved ? '<span class="chip ok">画风已确认 ✓</span>' : ''}
           ${(t.newCharacters || []).length ? `<span class="chip gold">新角色 · ${t.newCharacters.map((c) => esc(c.name)).join('、')}</span>` : ''}
           ${(t.messages || []).length ? `<span class="chip">${t.messages.length} 条交流</span>` : ''}
+          ${t.claimedAt && t.status !== 'done' ? `<span class="chip">领取于 ${relTime(t.claimedAt)}</span>` : ''}
+          ${t.submittedAt && t.status === 'submitted' ? `<span class="chip ok">交稿于 ${relTime(t.submittedAt)}</span>` : ''}
         </div>
         ${t.summary ? `<p class="summary">${esc(t.summary)}</p>` : ''}${t.feedback ? `<p class="summary feedback">主编反馈：${esc(t.feedback)}</p>` : ''}
-        ${(t.messages || []).length ? `<details class="fold" data-key="chat-${t.id}"><summary class="fold-title">主编与画手交流记录（${t.messages.length} 条）</summary><div class="chat">${t.messages.map((m) => `<div class="msg ${m.from === '主编' ? 'editor' : 'worker'}"><div class="msg-head">${esc(m.from)}<span>${esc(String(m.at || '').replace('T', ' ').slice(5, 16))}</span></div><div class="msg-body">${esc(m.text)}</div></div>`).join('')}</div></details>` : ''}
+        ${t.pageFeedback && Object.keys(t.pageFeedback).length ? `<div class="fix-list">${Object.entries(t.pageFeedback).map(([p, issue]) => `<div class="fix-item"><b>p${esc(p)}</b><span>${esc(issue)}</span></div>`).join('')}</div>` : ''}
+        ${t.plan && t.plan.length && t.status !== 'done' ? `<details class="fold" data-key="plan-${t.id}"><summary class="fold-title">拆页计划（${t.plan.length} 页）${t.planApproved ? '· 已审 ✓' : '· 待审'}</summary><div class="plan-list">${t.plan.map((pl) => `<div class="plan-item"><span class="pno">p${pl.page}</span><div><b>${esc(pl.title)}</b>${pl.scene ? `<div class="plan-scene">${esc(pl.scene)}</div>` : ''}${(pl.lines || []).length ? `<div class="plan-lines">${pl.lines.map((ln) => esc(ln.speaker) + '：' + esc(ln.dialogue)).join('　|　')}</div>` : ''}</div></div>`).join('')}</div></details>` : ''}
+        ${(t.messages || []).length ? `<details class="fold" data-key="chat-${t.id}"><summary class="fold-title">主编与画手交流记录（${t.messages.length} 条）</summary><div class="chat">${t.messages.slice(-30).map((m) => `<div class="msg ${m.from === '主编' ? 'editor' : 'worker'}"><div class="msg-head">${esc(m.from)}<span>${esc(String(m.at || '').replace('T', ' ').slice(5, 16))}</span></div><div class="msg-body">${esc(m.text)}</div></div>`).join('')}</div></details>` : ''}
         ${t.pages.length ? `<details class="fold" data-key="pages-${t.id}"><summary class="fold-title">交付画面（${t.pages.length} 页）· 点击放大</summary><div class="grid">${t.pages.map((p) => `<figure onclick="zoom(this)">
             <img loading="lazy" src="collab/img/${t.id}/${p.file}" alt="">
             <figcaption><span class="pno">p${p.page}</span> ${esc(p.title)}${p.dialogue ? `<br><span class="line">${esc(p.speaker)}：${esc(p.dialogue)}</span>` : ''}</figcaption>
@@ -757,6 +793,32 @@ async function collabRoute(req, res, url, path) {
         #zoom{position:fixed;inset:0;background:rgba(2,4,9,.94);display:none;align-items:center;justify-content:center;z-index:50;cursor:zoom-out;padding:18px;backdrop-filter:blur(6px)}
         #zoom img{max-width:min(560px,100%);max-height:100%;border-radius:14px;box-shadow:0 30px 80px rgba(0,0,0,.7)}
         footer{color:#5f6c88;font-size:12px;text-align:center;margin-top:26px;letter-spacing:.1em}
+        .rank-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+        .rank-item{display:flex;align-items:center;gap:13px;background:rgba(255,255,255,.035);border:1px solid var(--line);border-radius:16px;padding:13px 15px}
+        .rank-main{flex:1;min-width:0}
+        .rank-name{font-weight:900;font-size:15px}
+        .rank-name span{display:block;color:var(--dim);font-size:12px;font-weight:600;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .rank-bar{height:6px;background:rgba(255,255,255,.07);border-radius:999px;margin-top:9px;overflow:hidden}
+        .rank-bar div{height:100%;border-radius:999px;background:linear-gradient(90deg,var(--teal),var(--gold))}
+        .rank-num{text-align:right;color:var(--dim);font-size:12px}
+        .rank-num b{color:var(--gold);font-size:21px}
+        .rank-num span{display:block;margin-top:1px}
+        .cover-strip{display:flex;gap:8px;margin-top:15px;align-items:stretch}
+        .cover-strip img{width:19%;aspect-ratio:3/4.4;object-fit:cover;border-radius:11px;border:1px solid var(--line);cursor:zoom-in;transition:.2s}
+        .cover-strip img:hover{transform:translateY(-3px) scale(1.03);border-color:rgba(232,196,118,.6)}
+        .cover-more{display:flex;align-items:center;color:var(--dim);font-size:12px;font-weight:800;padding:0 4px}
+        .fix-list{margin-top:13px;display:grid;gap:7px}
+        .fix-item{display:flex;gap:10px;font-size:12.5px;line-height:1.55;color:#ffd9d9;background:rgba(230,57,70,.09);border:1px solid rgba(230,57,70,.28);border-radius:11px;padding:8px 12px}
+        .fix-item b{color:#ff8fa3;flex:none}
+        .plan-list{margin-top:10px;background:rgba(5,8,15,.55);border:1px solid var(--line);border-radius:14px;padding:8px 14px;max-height:420px;overflow:auto}
+        .plan-item{display:flex;gap:11px;padding:9px 0;border-bottom:1px dashed rgba(150,170,220,.10);font-size:13px;line-height:1.6}
+        .plan-item:last-child{border-bottom:none}
+        .plan-scene{color:#c9d3ea}
+        .plan-lines{color:var(--dim);font-size:12.5px;margin-top:2px}
+        .refresh-tip{color:#5f6c88;font-size:12px;margin-left:auto;font-variant-numeric:tabular-nums}
+        .search{margin-left:0}
+        .card.st-done .pipeline,.card.st-done .summary.feedback{display:none}
+        @media(max-width:860px){.rank-grid{grid-template-columns:1fr}}
         @media(max-width:860px){.cards{grid-template-columns:1fr}.stats{grid-template-columns:repeat(3,1fr)}header::before{display:none}}
         @media(max-width:560px){h1{font-size:29px}header{padding:22px 18px}.wrap{padding:16px 12px 48px}.card{padding:17px}.stats{grid-template-columns:repeat(2,1fr)}.stat:last-child{grid-column:span 2}.search{margin-left:0;width:100%}.act{flex-wrap:wrap}.grid{grid-template-columns:repeat(auto-fill,minmax(102px,1fr))}}
       </style></head><body>
@@ -780,9 +842,10 @@ async function collabRoute(req, res, url, path) {
         <button class="tab" data-filter="active">进行中<em>${counts.active}</em></button>
         <button class="tab" data-filter="open">待领取<em>${counts.open}</em></button>
         <button class="tab" data-filter="done">已合并<em>${counts.done}</em></button>
-        <input class="search" id="search" type="search" placeholder="搜章号 / 标题 / 画手">
+        <span class="refresh-tip" id="refresh-tip"></span><input class="search" id="search" type="search" placeholder="搜章号 / 标题 / 画手">
       </div>
       ${activityHtml}
+      ${rankHtml}
       <main class="cards">${cards}</main>
       <div class="none" id="none">没有符合条件的任务</div>
       <footer>交稿后由主编验收、配音并合并进阅读模式 · 韩立云皓 0.9 固定音色</footer>
@@ -809,9 +872,13 @@ async function collabRoute(req, res, url, path) {
           s.oninput = applyFilter;
           applyFilter();
         }
+        function zoomImg(img){ var z = document.getElementById('zoom'); z.querySelector('img').src = img.src; z.style.display = 'flex'; }
+        var countdown = 30;
+        setInterval(function(){ countdown--; if (countdown < 0) countdown = 30; var el = document.getElementById('refresh-tip'); if (el) el.textContent = countdown + 's 后刷新'; }, 1000);
         function zoom(fig){ var z = document.getElementById('zoom'); z.querySelector('img').src = fig.querySelector('img').src; z.style.display = 'flex'; }
         bind();
         setInterval(function(){
+          countdown = 30;
           if (document.getElementById('zoom').style.display === 'flex') return;
           fetch(location.href, { cache: 'no-store' }).then(function(r){ return r.text(); }).then(function(html){
             var doc = new DOMParser().parseFromString(html, 'text/html');
