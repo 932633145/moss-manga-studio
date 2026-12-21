@@ -619,7 +619,9 @@ async function collabRoute(req, res, url, path) {
     const workerStats = {};
     for (const t of tasks) {
       if (!t.worker) continue;
-      const w = workerStats[t.worker] || (workerStats[t.worker] = { name: t.worker, done: 0, pages: 0, current: null });
+      const w = workerStats[t.worker] || (workerStats[t.worker] = { name: t.worker, done: 0, pages: 0, current: null, lastAt: 0 });
+      for (const p of t.pages || []) { const at = new Date(p.at || 0).getTime(); if (at > w.lastAt) w.lastAt = at; }
+      for (const m of t.messages || []) { if (m.from === t.worker) { const at = new Date(m.at || m.time || 0).getTime(); if (at > w.lastAt) w.lastAt = at; } }
       w.pages += t.pages.length;
       if (t.status === 'done') w.done++;
       else w.current = t;
@@ -631,7 +633,7 @@ async function collabRoute(req, res, url, path) {
       <div class="panel-head"><span class="live-dot"></span><h3>画手战绩</h3><span class="panel-sub">按已合并章数排名</span></div>
       <div class="rank-grid">${rank.map((w, i) => `<div class="rank-item">
         <span class="avatar">${esc(w.name.slice(0, 1))}</span>
-        <div class="rank-main"><div class="rank-name">${MEDAL[i] || ''} ${esc(w.name)}<span>${w.current ? '正在画第' + w.current.chapter + '章《' + esc(w.current.title) + '》' : '暂无在画章节'}</span></div>
+        <div class="rank-main"><div class="rank-name">${MEDAL[i] || ''} ${esc(w.name)}${w.lastAt && Date.now() - w.lastAt < 30 * 60000 ? '<i class="online-dot" title="30分钟内有交页或留言"></i>' : ''}<span>${w.current ? '正在画第' + w.current.chapter + '章《' + esc(w.current.title) + '》' : '暂无在画章节'}${w.lastAt ? ' · 最近活跃 ' + Math.max(1, Math.round((Date.now() - w.lastAt) / 60000)) + ' 分钟前' : ''}</span></div>
         <div class="rank-bar"><div style="width:${Math.round((w.done / maxDone) * 100)}%"></div></div></div>
         <div class="rank-num"><b>${w.done}</b> 章<span>${w.pages} 页</span></div>
       </div>`).join('')}</div>
@@ -704,7 +706,7 @@ async function collabRoute(req, res, url, path) {
         </div>
         <div class="bar"><div class="fill" style="width:${pct}%"></div><span class="pct">${pct}%</span></div>
         <div class="pipeline">${pipeline}</div>
-        ${t.pages.length ? `<div class="cover-strip">${t.pages.slice(0, 5).map((p) => `<img loading="lazy" src="collab/img/${t.id}/${p.file}" alt="" onclick="zoomImg(this)">`).join('')}${t.pages.length > 5 ? `<span class="cover-more">+${t.pages.length - 5} 页</span>` : ''}</div>` : ''}
+        ${t.pages.length ? `<div class="cover-strip">${t.pages.slice(0, 5).map((p) => `<img loading="lazy" src="collab/img/${t.id}/${p.file}" alt="第${t.chapter}章 p${p.page} ${esc(p.title)}" onclick="zoomImg(this)">`).join('')}${t.pages.length > 5 ? `<span class="cover-more">+${t.pages.length - 5} 页</span>` : ''}</div>` : ''}
         <div class="chips">
           <span class="chip">${t.plan ? '拆页计划 ' + t.plan.length + ' 页' + (t.planApproved ? ' · 已审 ✓' : ' · 待审') : '未交拆页计划'}</span>
           ${t.styleApproved ? '<span class="chip ok">画风已确认 ✓</span>' : ''}
@@ -828,7 +830,14 @@ async function collabRoute(req, res, url, path) {
         .empty{border:1.5px dashed rgba(150,170,220,.30);border-radius:14px;color:var(--dim);text-align:center;padding:26px 16px;margin-top:15px;font-size:13.5px;background:rgba(255,255,255,.02)}
         .none{display:none;text-align:center;color:var(--dim);padding:50px 0;font-size:15px}
         #zoom{position:fixed;inset:0;background:rgba(2,4,9,.94);display:none;align-items:center;justify-content:center;z-index:50;cursor:zoom-out;padding:18px;backdrop-filter:blur(6px)}
-        #zoom img{max-width:min(560px,100%);max-height:100%;border-radius:14px;box-shadow:0 30px 80px rgba(0,0,0,.7)}
+        .zoom-fig{display:flex;flex-direction:column;align-items:center;gap:12px;max-height:100%}
+        #zoom img{max-width:min(560px,88vw);max-height:calc(100vh - 110px);border-radius:14px;box-shadow:0 30px 80px rgba(0,0,0,.7)}
+        #zoom-cap{color:#dbe4f7;font-size:14px;text-align:center;max-width:88vw}
+        #zoom-count{position:absolute;top:18px;right:22px;color:var(--gold);font-weight:800;font-size:14px}
+        .zoom-nav{position:absolute;top:50%;transform:translateY(-50%);width:48px;height:48px;border-radius:50%;border:1px solid rgba(232,196,118,.55);background:rgba(10,16,30,.82);color:var(--gold);font-size:28px;cursor:pointer;z-index:2}
+        .zoom-nav:hover{background:rgba(232,196,118,.22)}
+        .zoom-nav.prev{left:14px}.zoom-nav.next{right:14px}
+        .online-dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#3ddc84;box-shadow:0 0 9px #3ddc84;margin-left:7px;vertical-align:middle}
         footer{color:#5f6c88;font-size:12px;text-align:center;margin-top:26px;letter-spacing:.1em}
         .rank-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
         .rank-item{display:flex;align-items:center;gap:13px;background:rgba(255,255,255,.035);border:1px solid var(--line);border-radius:16px;padding:13px 15px}
@@ -935,7 +944,12 @@ async function collabRoute(req, res, url, path) {
       <footer>交稿后由主编验收、配音并合并进阅读模式 · 韩立云皓 0.9 固定音色</footer>
       </div>
       <button id="to-top" onclick="window.scrollTo({top:0,behavior:'smooth'})" title="回到顶部">↑</button>
-      <div id="zoom" onclick="this.style.display='none'"><img alt=""></div>
+      <div id="zoom" onclick="closeZoom()">
+        <button class="zoom-nav prev" onclick="event.stopPropagation();stepZoom(-1)">‹</button>
+        <figure class="zoom-fig"><img alt=""><figcaption id="zoom-cap"></figcaption></figure>
+        <button class="zoom-nav next" onclick="event.stopPropagation();stepZoom(1)">›</button>
+        <span id="zoom-count"></span>
+      </div>
       <script>
         var curFilter = sessionStorage.getItem('collab-filter') || 'all';
         function applyFilter(){
@@ -965,10 +979,46 @@ async function collabRoute(req, res, url, path) {
           location.href = './#/read/proj-ubm1kw';
         }
         window.addEventListener('scroll', function(){ document.getElementById('to-top').classList.toggle('show', window.scrollY > 700); }, { passive: true });
-        function zoomImg(img){ var z = document.getElementById('zoom'); z.querySelector('img').src = img.src; z.style.display = 'flex'; }
+        var zoomSet = [], zoomIdx = 0;
+        function showZoom(){
+          var z = document.getElementById('zoom');
+          z.querySelector('img').src = zoomSet[zoomIdx].src;
+          document.getElementById('zoom-cap').textContent = zoomSet[zoomIdx].cap || '';
+          document.getElementById('zoom-count').textContent = zoomSet.length > 1 ? (zoomIdx + 1) + ' / ' + zoomSet.length : '';
+          z.querySelectorAll('.zoom-nav').forEach(function(b){ b.style.display = zoomSet.length > 1 ? '' : 'none'; });
+          z.style.display = 'flex';
+        }
+        function stepZoom(d){ zoomIdx = (zoomIdx + d + zoomSet.length) % zoomSet.length; showZoom(); }
+        function closeZoom(){ document.getElementById('zoom').style.display = 'none'; }
+        document.addEventListener('keydown', function(e){
+          if (document.getElementById('zoom').style.display !== 'flex') return;
+          if (e.key === 'Escape') closeZoom();
+          if (e.key === 'ArrowRight') stepZoom(1);
+          if (e.key === 'ArrowLeft') stepZoom(-1);
+        });
+        var touchX = null;
+        document.addEventListener('touchstart', function(e){ touchX = e.touches[0].clientX; }, { passive: true });
+        document.addEventListener('touchend', function(e){
+          if (touchX === null || document.getElementById('zoom').style.display !== 'flex') return;
+          var dx = e.changedTouches[0].clientX - touchX;
+          if (Math.abs(dx) > 48) stepZoom(dx < 0 ? 1 : -1);
+          touchX = null;
+        }, { passive: true });
+        function zoomImg(img){
+          var group = img.closest('.cast-row,.cover-strip');
+          var imgs = group ? Array.prototype.slice.call(group.querySelectorAll('img')) : [img];
+          zoomSet = imgs.map(function(i){ return { src: i.src, cap: i.alt }; });
+          zoomIdx = Math.max(0, imgs.indexOf(img));
+          showZoom();
+        }
         var countdown = 30;
         setInterval(function(){ countdown--; if (countdown < 0) countdown = 30; var el = document.getElementById('refresh-tip'); if (el) el.textContent = countdown + 's 后刷新'; }, 1000);
-        function zoom(fig){ var z = document.getElementById('zoom'); z.querySelector('img').src = fig.querySelector('img').src; z.style.display = 'flex'; }
+        function zoom(fig){
+          var figs = Array.prototype.slice.call(fig.parentElement.querySelectorAll('figure'));
+          zoomSet = figs.map(function(f){ return { src: f.querySelector('img').src, cap: f.querySelector('figcaption').textContent.trim() }; });
+          zoomIdx = Math.max(0, figs.indexOf(fig));
+          showZoom();
+        }
         bind();
         setInterval(function(){
           countdown = 30;
