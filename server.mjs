@@ -760,7 +760,7 @@ async function collabRoute(req, res, url, path) {
       </section>`;
     }).join('');
     const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-      <meta name="viewport" content="width=device-width,initial-scale=1">
+      <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
       <title>协作任务看板 · 凡人修仙传</title>
       <style>
         *{box-sizing:border-box;margin:0}
@@ -803,7 +803,7 @@ async function collabRoute(req, res, url, path) {
         .act-time{color:var(--dim);font-variant-numeric:tabular-nums;flex:none}
         .act-tag{flex:none;font-size:11px;font-weight:800;border:1px solid;border-radius:6px;padding:1px 7px}
         .act-text{color:#c9d3ea;word-break:break-word}
-        .cards{display:grid;grid-template-columns:1fr 1fr;gap:18px;align-items:start}
+        .cards{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:start}
         .card{position:relative;overflow:hidden;border:1px solid var(--line);border-radius:22px;padding:22px;background:linear-gradient(160deg,rgba(22,32,56,.80),rgba(9,14,26,.86));backdrop-filter:blur(12px);box-shadow:0 18px 44px rgba(0,0,0,.38);transition:transform .25s,border-color .25s}
         .card:hover{transform:translateY(-3px);border-color:rgba(232,196,118,.42)}
         .card::before{content:'';position:absolute;left:0;right:0;top:0;height:3px;background:linear-gradient(90deg,transparent,var(--c),transparent)}
@@ -815,7 +815,7 @@ async function collabRoute(req, res, url, path) {
         .badge{display:inline-flex;align-items:center;gap:7px;padding:6px 13px;border-radius:999px;font-size:12.5px;font-weight:800;white-space:nowrap;border:1px solid}
         .badge i{width:8px;height:8px;border-radius:50%}
         .worker-row{display:flex;align-items:center;gap:10px;margin:16px 0 12px}
-        .avatar{width:34px;height:34px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-weight:900;color:#0a0f1e;background:linear-gradient(135deg,var(--gold),var(--teal));box-shadow:0 6px 18px rgba(57,213,192,.30)}
+        .avatar{flex:0 0 auto;width:34px;height:34px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-weight:900;color:#0a0f1e;background:linear-gradient(135deg,var(--gold),var(--teal));box-shadow:0 6px 18px rgba(57,213,192,.30)}
         .avatar.ghost{background:rgba(255,255,255,.08);color:var(--dim);box-shadow:none;border:1px dashed var(--line)}
         .worker-name{font-weight:800}
         .worker-name.dim{color:var(--dim);font-weight:600}
@@ -868,18 +868,18 @@ async function collabRoute(req, res, url, path) {
         .zoom-nav.prev{left:14px}.zoom-nav.next{right:14px}
         .online-dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#3ddc84;box-shadow:0 0 9px #3ddc84;margin-left:7px;vertical-align:middle}
         footer{color:#5f6c88;font-size:12px;text-align:center;margin-top:26px;letter-spacing:.1em}
-        .rank-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-        .rank-item{display:flex;align-items:center;gap:13px;background:rgba(255,255,255,.035);border:1px solid var(--line);border-radius:16px;padding:13px 15px}
+        .rank-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px}
+        .rank-item{display:flex;align-items:center;gap:13px;min-width:0;background:rgba(255,255,255,.035);border:1px solid var(--line);border-radius:16px;padding:13px 15px}
         .rank-main{flex:1;min-width:0}
         .rank-name{font-weight:900;font-size:15px}
         .rank-name span{display:block;color:var(--dim);font-size:12px;font-weight:600;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
         .rank-bar{height:6px;background:rgba(255,255,255,.07);border-radius:999px;margin-top:9px;overflow:hidden}
         .rank-bar div{height:100%;border-radius:999px;background:linear-gradient(90deg,var(--teal),var(--gold))}
-        .rank-num{text-align:right;color:var(--dim);font-size:12px}
+        .rank-num{flex:0 0 auto;text-align:right;color:var(--dim);font-size:12px}
         .rank-num b{color:var(--gold);font-size:21px}
         .rank-num span{display:block;margin-top:1px}
         .cover-strip{display:flex;gap:8px;margin-top:15px;align-items:stretch}
-        .cover-strip img{width:19%;aspect-ratio:3/4.4;object-fit:cover;border-radius:11px;border:1px solid var(--line);cursor:zoom-in;transition:.2s}
+        .cover-strip img{flex:1 1 0;min-width:0;width:19%;aspect-ratio:3/4.4;object-fit:cover;border-radius:11px;border:1px solid var(--line);cursor:zoom-in;transition:.2s}
         .cover-strip img:hover{transform:translateY(-3px) scale(1.03);border-color:rgba(232,196,118,.6)}
         .cover-more{display:flex;align-items:center;color:var(--dim);font-size:12px;font-weight:800;padding:0 4px}
         .fix-list{margin-top:13px;display:grid;gap:7px}
@@ -938,8 +938,53 @@ async function collabRoute(req, res, url, path) {
         .chart-bar{width:100%;max-width:30px;border-radius:6px 6px 2px 2px;background:linear-gradient(180deg,var(--gold),rgba(57,213,192,.75));box-shadow:0 6px 16px rgba(232,196,118,.25);transition:height .5s}
         .chart-num{color:var(--gold);font-size:12px;font-weight:900;min-height:15px}
         .chart-hour{color:var(--dim);font-size:10.5px}
-        @media(max-width:860px){.rank-grid{grid-template-columns:1fr}}
-        @media(max-width:860px){.cards{grid-template-columns:1fr}.stats{grid-template-columns:repeat(3,1fr)}header::before{display:none}}
+        img{max-width:100%}
+        .msg-body,.plan-scene,.plan-lines,.summary,.act-text{overflow-wrap:anywhere}
+        @media(max-width:860px){.rank-grid{grid-template-columns:minmax(0,1fr)}.cards{grid-template-columns:minmax(0,1fr)}}
+        @media(max-width:640px){
+          .wrap{padding:14px 10px calc(48px + env(safe-area-inset-bottom))}
+          header{padding:20px 16px;border-radius:20px}
+          h1{font-size:27px}
+          .kicker{letter-spacing:.32em}
+          .sub{font-size:13px;gap:8px}
+          .stats{gap:9px;margin-top:16px}
+          .stat{padding:12px 6px;border-radius:14px}
+          .stat b{font-size:22px}
+          .serial-progress{gap:9px;font-size:12px}
+          .serial-bar{flex:1 1 100%;order:3}
+          .serial-progress .act-btn{margin-left:auto}
+          .toolbar{gap:8px;padding:10px;border-radius:16px;top:6px}
+          .tab{padding:8px 13px;font-size:13px;min-height:38px}
+          .search{flex:1 1 100%;order:5;font-size:16px;min-height:42px}
+          .refresh-tip{margin-left:auto}
+          .panel{padding:16px 14px;border-radius:18px;margin-bottom:14px}
+          .panel-head{flex-wrap:wrap;gap:7px}
+          .panel-sub{margin-left:0;font-size:11.5px}
+          .act{gap:7px;font-size:12.5px;line-height:1.55}
+          .act-time{font-size:11.5px}
+          .rank-item{padding:12px;gap:10px}
+          .rank-name{font-size:14px}
+          .rank-num b{font-size:18px}
+          .chart-row{gap:2px;height:104px}
+          .chart-col:nth-child(even) .chart-hour{visibility:hidden}
+          .cast-item{flex-basis:96px}
+          .card{padding:16px;border-radius:18px}
+          .watermark{font-size:64px;right:8px}
+          .pipeline{gap:3px;flex-wrap:nowrap}
+          .step{font-size:10.5px;gap:3px;white-space:nowrap}
+          .step i{width:7px;height:7px}
+          .step-line{min-width:4px}
+          .actions .act-btn{flex:1;justify-content:center;min-height:44px}
+          .grid{grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:9px}
+          .chat{padding:10px}
+          .msg{max-width:92%}
+          #to-top{right:14px;bottom:calc(18px + env(safe-area-inset-bottom))}
+          .zoom-nav{width:42px;height:42px;font-size:24px}
+          .zoom-nav.prev{left:8px}.zoom-nav.next{right:8px}
+          #zoom{padding:12px}
+          footer{font-size:12px;padding:0 8px}
+        }
+        @media(max-width:860px){.stats{grid-template-columns:repeat(3,1fr)}header::before{display:none}}
         @media(max-width:560px){h1{font-size:29px}header{padding:22px 18px}.wrap{padding:16px 12px 48px}.card{padding:17px}.stats{grid-template-columns:repeat(2,1fr)}.stat:last-child{grid-column:span 2}.search{margin-left:0;width:100%}.act{flex-wrap:wrap}.grid{grid-template-columns:repeat(auto-fill,minmax(102px,1fr))}}
       </style></head><body>
       <div class="bg"></div><div class="aurora"></div>
