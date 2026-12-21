@@ -647,6 +647,17 @@ async function collabRoute(req, res, url, path) {
       if (h < 24) return h + ' 小时前';
       return Math.floor(h / 24) + ' 天前';
     };
+    let chapterStart = {};
+    let charCount = 0;
+    try {
+      const proj = JSON.parse(readFileSync(join(ARCHIVE, 'projects', 'proj-ubm1kw', 'project.json'), 'utf8'));
+      charCount = (proj.characters || []).length;
+      let acc = 0;
+      for (const ch of proj.chapters || []) {
+        if (ch.pages && ch.pages.length) chapterStart[ch.id] = { pageId: ch.pages[0], index: acc };
+        acc += (ch.pages || []).length;
+      }
+    } catch {}
     const cards = sorted.map((t) => {
       let [label, color, bg] = STATUS[t.status] || STATUS.open;
       if (t.status === 'claimed' && !t.styleApproved) label = t.pages.some((p) => p.page === 1) ? '试画待确认' : '待交试画页';
@@ -682,6 +693,10 @@ async function collabRoute(req, res, url, path) {
           ${t.submittedAt && t.status === 'submitted' ? `<span class="chip ok">交稿于 ${relTime(t.submittedAt)}</span>` : ''}
         </div>
         ${t.summary ? `<p class="summary">${esc(t.summary)}</p>` : ''}${t.feedback ? `<p class="summary feedback">主编反馈：${esc(t.feedback)}</p>` : ''}
+        ${t.status === 'done' ? `<div class="actions">
+          ${chapterStart['ch' + t.chapter] ? `<button class="act-btn gold" onclick="readChapter('${chapterStart['ch' + t.chapter].pageId}','ch${t.chapter}',${chapterStart['ch' + t.chapter].index})">▶ 阅读本章</button>` : ''}
+          ${existsSync(join(ARCHIVE, 'projects', 'proj-ubm1kw', 'exports', 'ch' + t.chapter + '.mp4')) ? `<a class="act-btn" href="media/proj-ubm1kw/exports/ch${t.chapter}.mp4" target="_blank" rel="noopener">🎬 有声视频</a>` : ''}
+        </div>` : ''}
         ${t.pageFeedback && Object.keys(t.pageFeedback).length ? `<div class="fix-list">${Object.entries(t.pageFeedback).map(([p, issue]) => `<div class="fix-item"><b>p${esc(p)}</b><span>${esc(issue)}</span></div>`).join('')}</div>` : ''}
         ${t.plan && t.plan.length && t.status !== 'done' ? `<details class="fold" data-key="plan-${t.id}"><summary class="fold-title">拆页计划（${t.plan.length} 页）${t.planApproved ? '· 已审 ✓' : '· 待审'}</summary><div class="plan-list">${t.plan.map((pl) => `<div class="plan-item"><span class="pno">p${pl.page}</span><div><b>${esc(pl.title)}</b>${pl.scene ? `<div class="plan-scene">${esc(pl.scene)}</div>` : ''}${(pl.lines || []).length ? `<div class="plan-lines">${pl.lines.map((ln) => esc(ln.speaker) + '：' + esc(ln.dialogue)).join('　|　')}</div>` : ''}</div></div>`).join('')}</div></details>` : ''}
         ${(t.messages || []).length ? `<details class="fold" data-key="chat-${t.id}"><summary class="fold-title">主编与画手交流记录（${t.messages.length} 条）</summary><div class="chat">${t.messages.slice(-30).map((m) => `<div class="msg ${m.from === '主编' ? 'editor' : 'worker'}"><div class="msg-head">${esc(m.from)}<span>${esc(String(m.at || '').replace('T', ' ').slice(5, 16))}</span></div><div class="msg-body">${esc(m.text)}</div></div>`).join('')}</div></details>` : ''}
@@ -840,6 +855,16 @@ async function collabRoute(req, res, url, path) {
         ::selection{background:rgba(232,196,118,.35)}
         footer::before{content:'✦ ';color:var(--gold)}footer::after{content:' ✦';color:var(--gold)}
         @media(max-width:560px){.seal{width:44px;height:44px;font-size:11px;right:10px;bottom:10px}.toolbar{top:6px}}
+        .serial-progress{display:flex;align-items:center;gap:13px;margin-top:17px;position:relative;color:var(--dim);font-size:12.5px;flex-wrap:wrap}
+        .serial-bar{flex:1;min-width:110px;height:8px;background:rgba(10,16,30,.72);border:1px solid var(--line);border-radius:999px;overflow:hidden}
+        .serial-bar div{height:100%;border-radius:999px;background:linear-gradient(90deg,var(--teal),var(--gold));box-shadow:0 0 14px rgba(232,196,118,.55)}
+        .actions{display:flex;gap:10px;margin-top:15px;flex-wrap:wrap}
+        .act-btn{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:rgba(255,255,255,.05);color:var(--text);padding:9px 17px;border-radius:999px;font-size:13.5px;font-weight:800;cursor:pointer;text-decoration:none;transition:.2s}
+        .act-btn:hover{transform:translateY(-2px);border-color:rgba(57,213,192,.6)}
+        .act-btn.gold{background:linear-gradient(92deg,var(--gold),#f3d894);color:#0a0f1e;border-color:transparent;box-shadow:0 8px 24px rgba(232,196,118,.30)}
+        #to-top{position:fixed;right:18px;bottom:22px;width:46px;height:46px;border-radius:50%;border:1px solid rgba(232,196,118,.55);background:rgba(10,16,30,.86);color:var(--gold);font-size:19px;font-weight:900;cursor:pointer;opacity:0;pointer-events:none;transition:.25s;z-index:40;backdrop-filter:blur(10px)}
+        #to-top.show{opacity:1;pointer-events:auto}
+        #to-top:hover{transform:translateY(-3px)}
         @media(max-width:860px){.rank-grid{grid-template-columns:1fr}}
         @media(max-width:860px){.cards{grid-template-columns:1fr}.stats{grid-template-columns:repeat(3,1fr)}header::before{display:none}}
         @media(max-width:560px){h1{font-size:29px}header{padding:22px 18px}.wrap{padding:16px 12px 48px}.card{padding:17px}.stats{grid-template-columns:repeat(2,1fr)}.stat:last-child{grid-column:span 2}.search{margin-left:0;width:100%}.act{flex-wrap:wrap}.grid{grid-template-columns:repeat(auto-fill,minmax(102px,1fr))}}
@@ -857,6 +882,12 @@ async function collabRoute(req, res, url, path) {
           <div class="stat"><b>${totalPages}</b><span>已交页数</span></div>
           <div class="stat"><b>${latestDone ? '第' + latestDone.chapter + '章' : '—'}</b><span>最新合并</span></div>
         </div>
+        <div class="serial-progress">
+          <span>连载进度</span>
+          <div class="serial-bar"><div style="width:${counts.all ? Math.round((counts.done / counts.all) * 100) : 0}%"></div></div>
+          <span>${latestDone ? '第755章 → 第' + latestDone.chapter + '章' : ''}${charCount ? ' · 角色表 ' + charCount + ' 人' : ''}</span>
+          <a class="act-btn gold" href="./#/read/proj-ubm1kw">▶ 进入阅读模式</a>
+        </div>
       </header>
       <div class="toolbar">
         <a class="back" href="./">← 漫画工作室</a>
@@ -872,6 +903,7 @@ async function collabRoute(req, res, url, path) {
       <div class="none" id="none">没有符合条件的任务</div>
       <footer>交稿后由主编验收、配音并合并进阅读模式 · 韩立云皓 0.9 固定音色</footer>
       </div>
+      <button id="to-top" onclick="window.scrollTo({top:0,behavior:'smooth'})" title="回到顶部">↑</button>
       <div id="zoom" onclick="this.style.display='none'"><img alt=""></div>
       <script>
         var curFilter = sessionStorage.getItem('collab-filter') || 'all';
@@ -897,6 +929,11 @@ async function collabRoute(req, res, url, path) {
           var io = new IntersectionObserver(function(es){ es.forEach(function(e){ if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); } }); }, { threshold: 0.04 });
           document.querySelectorAll('.card,.panel').forEach(function(el){ io.observe(el); });
         }
+        function readChapter(pageId, chapter, index){
+          try { localStorage.setItem('manga-reader-pos:proj-ubm1kw', JSON.stringify({ pageId: pageId, chapter: chapter, index: index, at: Date.now() })); } catch (e) {}
+          location.href = './#/read/proj-ubm1kw';
+        }
+        window.addEventListener('scroll', function(){ document.getElementById('to-top').classList.toggle('show', window.scrollY > 700); }, { passive: true });
         function zoomImg(img){ var z = document.getElementById('zoom'); z.querySelector('img').src = img.src; z.style.display = 'flex'; }
         var countdown = 30;
         setInterval(function(){ countdown--; if (countdown < 0) countdown = 30; var el = document.getElementById('refresh-tip'); if (el) el.textContent = countdown + 's 后刷新'; }, 1000);
