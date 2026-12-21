@@ -633,7 +633,7 @@ async function collabRoute(req, res, url, path) {
       <div class="panel-head"><span class="live-dot"></span><h3>画手战绩</h3><span class="panel-sub">按已合并章数排名</span></div>
       <div class="rank-grid">${rank.map((w, i) => `<div class="rank-item">
         <span class="avatar">${esc(w.name.slice(0, 1))}</span>
-        <div class="rank-main"><div class="rank-name">${MEDAL[i] || ''} ${esc(w.name)}${w.lastAt && Date.now() - w.lastAt < 30 * 60000 ? '<i class="online-dot" title="30分钟内有交页或留言"></i>' : ''}<span>${w.current ? '正在画第' + w.current.chapter + '章《' + esc(w.current.title) + '》' : '暂无在画章节'}${w.lastAt ? ' · 最近活跃 ' + Math.max(1, Math.round((Date.now() - w.lastAt) / 60000)) + ' 分钟前' : ''}</span></div>
+        <div class="rank-main"><div class="rank-name">${MEDAL[i] || ''} ${esc(w.name)}${w.lastAt && Date.now() - w.lastAt < 30 * 60000 ? '<i class="online-dot" title="30分钟内有交页或留言"></i>' : ''}<span>${w.current ? '正在画第' + w.current.chapter + '章《' + esc(w.current.title) + '》' : '暂无在画章节'}${w.lastAt ? ' · 最近活跃 ' + (() => { const m = Math.max(1, Math.round((Date.now() - w.lastAt) / 60000)); return m < 60 ? m + ' 分钟前' : m < 1440 ? Math.round(m / 60) + ' 小时前' : Math.round(m / 1440) + ' 天前'; })() : ''}</span></div>
         <div class="rank-bar"><div style="width:${Math.round((w.done / maxDone) * 100)}%"></div></div></div>
         <div class="rank-num"><b>${w.done}</b> 章<span>${w.pages} 页</span></div>
       </div>`).join('')}</div>
@@ -672,6 +672,20 @@ async function collabRoute(req, res, url, path) {
         acc += (ch.pages || []).length;
       }
     } catch {}
+    const hourBuckets = Array.from({ length: 24 }, () => ({ chapters: 0, pages: 0 }));
+    for (const t of tasks) {
+      if (t.status !== 'done' || !t.submittedAt) continue;
+      const d = new Date(new Date(t.submittedAt).getTime() + 8 * 3600e3);
+      if (d.toISOString().slice(0, 10) !== new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)) continue;
+      hourBuckets[d.getUTCHours()].chapters++;
+      hourBuckets[d.getUTCHours()].pages += t.pages.length;
+    }
+    const maxHour = Math.max(1, ...hourBuckets.map((b) => b.chapters));
+    const activeHours = hourBuckets.map((b, h) => ({ ...b, h })).filter((b) => b.chapters > 0);
+    const chartHtml = activeHours.length ? `<section class="panel chart">
+      <div class="panel-head"><span class="live-dot"></span><h3>今日产量</h3><span class="panel-sub">按小时合并章数 · 共 ${activeHours.reduce((a, b) => a + b.chapters, 0)} 章 / ${activeHours.reduce((a, b) => a + b.pages, 0)} 页</span></div>
+      <div class="chart-row">${hourBuckets.map((b, h) => `<div class="chart-col" title="${h}时：${b.chapters}章 / ${b.pages}页"><span class="chart-num">${b.chapters || ''}</span><div class="chart-bar" style="height:${Math.max(3, Math.round((b.chapters / maxHour) * 72))}px"></div><span class="chart-hour">${h}</span></div>`).join('')}</div>
+    </section>` : '';
     const castHtml = cast.length ? `<section class="panel cast">
       <div class="panel-head"><span class="live-dot"></span><h3>角色阵容</h3><span class="panel-sub">${cast.length} 人 · 三视图与固定配音已锁定 · 点图放大</span></div>
       <div class="cast-row">${cast.map((c) => `<figure class="cast-item" title="${esc(c.look || '')}">
@@ -690,7 +704,7 @@ async function collabRoute(req, res, url, path) {
       const cat = t.status === 'open' ? 'open' : t.status === 'done' ? 'done' : 'active';
       const step = stepOf(t);
       const pipeline = STEPS.map((s, i) => `<span class="step ${i < step ? 'ok' : i === step && t.status !== 'open' ? 'now' : ''}"><i></i>${s}</span>`).join('<span class="step-line"></span>');
-      return `<section class="card st-${t.status}" data-cat="${cat}" data-search="${esc(t.chapter + ' ' + t.title + ' ' + (t.worker || ''))}" style="--c:${color}">
+      return `<section class="card st-${t.status}" data-cat="${cat}" data-chapter="${t.chapter}" data-search="${esc(t.chapter + ' ' + t.title + ' ' + (t.worker || '') + ' ' + (t.newCharacters || []).map((c) => c.name).join(' '))}" style="--c:${color}">
         <div class="watermark">${t.chapter}</div>
         ${t.status === 'done' ? '<span class="seal">已合并</span>' : ''}${t.status === 'submitted' ? '<span class="ribbon">待验收</span>' : ''}
         <div class="card-head">
@@ -714,6 +728,7 @@ async function collabRoute(req, res, url, path) {
           ${(t.messages || []).length ? `<span class="chip">${t.messages.length} 条交流</span>` : ''}
           ${t.claimedAt && t.status !== 'done' ? `<span class="chip">领取于 ${relTime(t.claimedAt)}</span>` : ''}
           ${t.submittedAt && t.status === 'submitted' ? `<span class="chip ok">交稿于 ${relTime(t.submittedAt)}</span>` : ''}
+          ${(() => { if (t.status !== 'claimed' || !t.claimedAt || t.pages.length < 2) return ''; const mins = (Date.now() - new Date(t.claimedAt).getTime()) / 60000; if (!(mins > 2)) return ''; const per10 = Math.round((t.pages.length / mins) * 10 * 10) / 10; const left = Math.max(0, target - t.pages.length); const eta = per10 > 0 && left > 0 ? Math.round(left / (per10 / 10)) : 0; return `<span class="chip gold">⚡ 约 ${per10} 页/10分钟${eta ? ' · 预计还需 ' + eta + ' 分钟' : ''}</span>`; })()}
         </div>
         ${t.summary ? `<p class="summary">${esc(t.summary)}</p>` : ''}${t.feedback ? `<p class="summary feedback">主编反馈：${esc(t.feedback)}</p>` : ''}
         ${t.status === 'done' ? `<div class="actions">
@@ -904,6 +919,11 @@ async function collabRoute(req, res, url, path) {
         .cast-item figcaption{padding:8px 10px 10px;text-align:center}
         .cast-item figcaption b{display:block;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
         .cast-item figcaption span{color:var(--dim);font-size:11.5px}
+        .chart-row{display:flex;align-items:flex-end;gap:4px;height:118px;padding:6px 2px 0}
+        .chart-col{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:4px;height:100%}
+        .chart-bar{width:100%;max-width:30px;border-radius:6px 6px 2px 2px;background:linear-gradient(180deg,var(--gold),rgba(57,213,192,.75));box-shadow:0 6px 16px rgba(232,196,118,.25);transition:height .5s}
+        .chart-num{color:var(--gold);font-size:12px;font-weight:900;min-height:15px}
+        .chart-hour{color:var(--dim);font-size:10.5px}
         @media(max-width:860px){.rank-grid{grid-template-columns:1fr}}
         @media(max-width:860px){.cards{grid-template-columns:1fr}.stats{grid-template-columns:repeat(3,1fr)}header::before{display:none}}
         @media(max-width:560px){h1{font-size:29px}header{padding:22px 18px}.wrap{padding:16px 12px 48px}.card{padding:17px}.stats{grid-template-columns:repeat(2,1fr)}.stat:last-child{grid-column:span 2}.search{margin-left:0;width:100%}.act{flex-wrap:wrap}.grid{grid-template-columns:repeat(auto-fill,minmax(102px,1fr))}}
@@ -934,10 +954,11 @@ async function collabRoute(req, res, url, path) {
         <button class="tab" data-filter="active">进行中<em>${counts.active}</em></button>
         <button class="tab" data-filter="open">待领取<em>${counts.open}</em></button>
         <button class="tab" data-filter="done">已合并<em>${counts.done}</em></button>
-        <span class="refresh-tip" id="refresh-tip"></span><input class="search" id="search" type="search" placeholder="搜章号 / 标题 / 画手">
+        <button class="tab" id="sort-btn" onclick="toggleSort()">章号 ↓</button><span class="refresh-tip" id="refresh-tip"></span><input class="search" id="search" type="search" placeholder="搜章号 / 标题 / 画手">
       </div>
       ${activityHtml}
       ${rankHtml}
+      ${chartHtml}
       ${castHtml}
       <main class="cards">${cards}</main>
       <div class="none" id="none">没有符合条件的任务</div>
@@ -970,10 +991,22 @@ async function collabRoute(req, res, url, path) {
           var s = document.getElementById('search');
           s.oninput = applyFilter;
           applyFilter();
+          applySort();
           document.body.classList.add('js-reveal');
           var io = new IntersectionObserver(function(es){ es.forEach(function(e){ if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); } }); }, { threshold: 0.04 });
           document.querySelectorAll('.card,.panel').forEach(function(el){ io.observe(el); });
         }
+        var sortAsc = sessionStorage.getItem('collab-sort') === 'asc';
+        function applySort(){
+          var main = document.querySelector('.cards');
+          if (!main) return;
+          var cards = Array.prototype.slice.call(main.querySelectorAll('.card'));
+          cards.sort(function(a, b){ return sortAsc ? a.dataset.chapter - b.dataset.chapter : b.dataset.chapter - a.dataset.chapter; });
+          cards.forEach(function(c){ main.appendChild(c); });
+          var btn = document.getElementById('sort-btn');
+          if (btn) btn.textContent = sortAsc ? '章号 ↑' : '章号 ↓';
+        }
+        function toggleSort(){ sortAsc = !sortAsc; sessionStorage.setItem('collab-sort', sortAsc ? 'asc' : 'desc'); applySort(); }
         function readChapter(pageId, chapter, index){
           try { localStorage.setItem('manga-reader-pos:proj-ubm1kw', JSON.stringify({ pageId: pageId, chapter: chapter, index: index, at: Date.now() })); } catch (e) {}
           location.href = './#/read/proj-ubm1kw';
