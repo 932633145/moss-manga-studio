@@ -647,17 +647,38 @@ async function collabRoute(req, res, url, path) {
       if (h < 24) return h + ' 小时前';
       return Math.floor(h / 24) + ' 天前';
     };
+    let cast = [];
+    const VOICE_NAME = { Yunhao: '云皓', Yunye: '云野', Yunfeng: '云枫', Xiaoyi: '晓伊', Yunyang: '云扬', Yunjie: '云杰', Yunze: '云泽', Yunxi: '云希', Xiaoxiao: '晓晓', Yunjian: '云健' };
+    const voiceLabel = (v) => {
+      const m = String(v || '').match(/zh-CN-(\w+)Neural@([\d.]+)/);
+      return m ? (VOICE_NAME[m[1]] || m[1]) + ' ' + m[2] + 'x' : '';
+    };
+    const castName = (c) => {
+      if (/[\u4e00-\u9fff]/.test(c.name || '') && (c.name || '').length <= 10) return c.name;
+      if (c.note && c.note.length <= 10) return c.note;
+      return c.name || c.id;
+    };
     let chapterStart = {};
     let charCount = 0;
     try {
       const proj = JSON.parse(readFileSync(join(ARCHIVE, 'projects', 'proj-ubm1kw', 'project.json'), 'utf8'));
       charCount = (proj.characters || []).length;
+      cast = proj.characters || [];
       let acc = 0;
       for (const ch of proj.chapters || []) {
         if (ch.pages && ch.pages.length) chapterStart[ch.id] = { pageId: ch.pages[0], index: acc };
         acc += (ch.pages || []).length;
       }
     } catch {}
+    const castHtml = cast.length ? `<section class="panel cast">
+      <div class="panel-head"><span class="live-dot"></span><h3>角色阵容</h3><span class="panel-sub">${cast.length} 人 · 三视图与固定配音已锁定 · 点图放大</span></div>
+      <div class="cast-row">${cast.map((c) => `<figure class="cast-item" title="${esc(c.look || '')}">
+        ${c.sheet ? `<img loading="lazy" src=".${esc(c.sheet)}" alt="${esc(castName(c))}三视图" onclick="zoomImg(this)">` : '<div class="cast-noimg">无三视图</div>'}
+        <figcaption><b>${esc(castName(c))}</b><span>🎙 ${esc(voiceLabel(c.voice))}</span></figcaption>
+      </figure>`).join('')}</div>
+    </section>` : '';
+    const todayCST = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+    const doneToday = tasks.filter((t) => t.status === 'done' && t.submittedAt && new Date(new Date(t.submittedAt).getTime() + 8 * 3600e3).toISOString().slice(0, 10) === todayCST);
     const cards = sorted.map((t) => {
       let [label, color, bg] = STATUS[t.status] || STATUS.open;
       if (t.status === 'claimed' && !t.styleApproved) label = t.pages.some((p) => p.page === 1) ? '试画待确认' : '待交试画页';
@@ -865,6 +886,15 @@ async function collabRoute(req, res, url, path) {
         #to-top{position:fixed;right:18px;bottom:22px;width:46px;height:46px;border-radius:50%;border:1px solid rgba(232,196,118,.55);background:rgba(10,16,30,.86);color:var(--gold);font-size:19px;font-weight:900;cursor:pointer;opacity:0;pointer-events:none;transition:.25s;z-index:40;backdrop-filter:blur(10px)}
         #to-top.show{opacity:1;pointer-events:auto}
         #to-top:hover{transform:translateY(-3px)}
+        .cast-row{display:flex;gap:13px;overflow-x:auto;padding:4px 2px 12px;scroll-snap-type:x proximity}
+        .cast-row::-webkit-scrollbar{height:7px}
+        .cast-item{flex:0 0 118px;scroll-snap-align:start;background:rgba(5,8,15,.55);border:1px solid var(--line);border-radius:15px;overflow:hidden;cursor:zoom-in;transition:.22s}
+        .cast-item:hover{transform:translateY(-4px);border-color:rgba(232,196,118,.6);box-shadow:0 14px 30px rgba(0,0,0,.45)}
+        .cast-item img{width:100%;aspect-ratio:4/5;object-fit:cover;object-position:top;display:block}
+        .cast-noimg{aspect-ratio:4/5;display:flex;align-items:center;justify-content:center;color:var(--dim);font-size:12px}
+        .cast-item figcaption{padding:8px 10px 10px;text-align:center}
+        .cast-item figcaption b{display:block;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .cast-item figcaption span{color:var(--dim);font-size:11.5px}
         @media(max-width:860px){.rank-grid{grid-template-columns:1fr}}
         @media(max-width:860px){.cards{grid-template-columns:1fr}.stats{grid-template-columns:repeat(3,1fr)}header::before{display:none}}
         @media(max-width:560px){h1{font-size:29px}header{padding:22px 18px}.wrap{padding:16px 12px 48px}.card{padding:17px}.stats{grid-template-columns:repeat(2,1fr)}.stat:last-child{grid-column:span 2}.search{margin-left:0;width:100%}.act{flex-wrap:wrap}.grid{grid-template-columns:repeat(auto-fill,minmax(102px,1fr))}}
@@ -885,7 +915,7 @@ async function collabRoute(req, res, url, path) {
         <div class="serial-progress">
           <span>连载进度</span>
           <div class="serial-bar"><div style="width:${counts.all ? Math.round((counts.done / counts.all) * 100) : 0}%"></div></div>
-          <span>${latestDone ? '第755章 → 第' + latestDone.chapter + '章' : ''}${charCount ? ' · 角色表 ' + charCount + ' 人' : ''}</span>
+          <span>${latestDone ? '第755章 → 第' + latestDone.chapter + '章' : ''}${charCount ? ' · 角色表 ' + charCount + ' 人' : ''}${doneToday.length ? ' · 今日合并 ' + doneToday.length + ' 章' : ''}</span>
           <a class="act-btn gold" href="./#/read/proj-ubm1kw">▶ 进入阅读模式</a>
         </div>
       </header>
@@ -899,6 +929,7 @@ async function collabRoute(req, res, url, path) {
       </div>
       ${activityHtml}
       ${rankHtml}
+      ${castHtml}
       <main class="cards">${cards}</main>
       <div class="none" id="none">没有符合条件的任务</div>
       <footer>交稿后由主编验收、配音并合并进阅读模式 · 韩立云皓 0.9 固定音色</footer>
